@@ -207,17 +207,22 @@ def test_env_model_overrides_argument(policy_hub: Path, tmp_path: Path, monkeypa
     assert "claude-opus-5 · tier=frontier" in brief
 
 
-def test_matching_tier_claims_and_stamps_event(policy_hub: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("model", ["claude-sonnet-5", "gpt-6.2-sol"])
+def test_matching_tier_claims_and_stamps_event(
+    policy_hub: Path, tmp_path: Path, model: str
+) -> None:
     hub = Hub(policy_hub)
     _activate_tiered(hub, tmp_path)
     worktree = project(tmp_path / "work")
-    record_session("one", "codex", "claude-sonnet-5", "standard")
+    brief = hub.brief(worktree, model=model, actor="codex", session="one")
+    assert f"{model} · tier=standard" in brief
+    assert "review: ready" not in brief
     event = hub.claim_task("tiered", "exec", "codex", "one", worktree)
-    assert event["payload"]["model"] == "claude-sonnet-5"
+    assert event["payload"]["model"] == model
     assert event["payload"]["tier"] == "standard"
     assert event["payload"]["tier_override"] is False
     task = load_state(policy_hub).plans["tiered"].tasks["exec"]
-    assert (task.model, task.tier) == ("claude-sonnet-5", "standard")
+    assert (task.model, task.tier) == (model, "standard")
 
 
 def test_mismatched_tier_is_rejected_both_ways(policy_hub: Path, tmp_path: Path) -> None:

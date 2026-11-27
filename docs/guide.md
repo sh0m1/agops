@@ -530,6 +530,10 @@ over 10 MiB and credential-like content, warns on remote `<script src>`, re-rend
 and prints the vault path to cite in a checkpoint. Registering the same slug again replaces the
 page. The plan must exist, and so must the task if `--task` is given.
 
+For HTML with non-ASCII characters, put `<meta charset="utf-8">` near the start of the head.
+Registration requires a UTF-8 BOM or an effective declaration in the first 1,024 bytes.
+Render the exact file after the last edit, then check the published view.
+
 #### Where pages live (the "pages dir")
 
 Pages are **not stored in the hub**. They are plain HTML files in one local folder, so they do
@@ -627,7 +631,7 @@ may also follow. `--repo PATH` before the subcommand selects a hub path explicit
 | `setup` | `[--remote URL \| --local] [--profile N] [--default] [--runtime PATH] [--keep-claude-memory]` | Idempotent: creates/clones the hub, writes instruction blocks, registers MCP, installs skills. |
 | `profile list` / `profile default NAME` | | |
 | `adapter install PATH` | `[--tools agents,claude,gemini,cursor,copilot]` (default `agents,claude`) | Writes the managed block into repo-level instruction files. |
-| `skills install` | | |
+| `skills install` | `[NAME ...]` | Installs the named skills in both clients. With no names, installs `agops-notes` and refreshes existing managed copies. |
 | `sync` | | Fetch remote, fast-forward, publish queued checkpoints, refresh vault. |
 | `doctor` / `scan` | | Health report / content validation. |
 | `session` | `[--model ID] [--session ID] [--actor A] [--value]` | Without `--model`: prints a fresh UUID. With: records model and tier. |

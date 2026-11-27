@@ -5,7 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
@@ -51,7 +51,7 @@ CLI: keep one stable session ID. Prefix every call with `AGOPS_SESSION=<id> AGOP
 
 ## Pages
 
-For every plan, architecture proposal, review, and multi-step debugging report, create and register a self-contained HTML preview before you hand it off. Use inline SVG or Mermaid when a diagram helps. For routine fixes and status, create one when requested. Save Claude Artifacts to HTML too. Register with `agops page add <file> --plan <id> [--task <id>]` (MCP `hub_add_page`). Cite the returned path in the task checkpoint and link the preview in your reply. If registration fails, link the local HTML and report the failure.
+Make an HTML page only for plans, architecture, reviews and multi-step debugging reports, not for one-line fixes or status. Write one self-contained file with inline SVG or Mermaid and no build step. Put `<meta charset="utf-8">` at the start of the page head. After the last edit, render the exact file that you will register or publish. Register it with `agops page add <file> --plan <id> [--task <id>]` (MCP `hub_add_page`) and cite the printed path in the task checkpoint. Claude registers the file before publishing an Artifact. Open the published view and check it before reporting completion.
 {MANAGED_END}
 """  # noqa: E501 - exact reviewed text; each paragraph is one line
 
@@ -359,6 +359,7 @@ def _ensure_codex_env_vars(config: Path) -> bool:
 
 MANAGED_SKILL_MARKER = "managed-by: agops"
 SKILL_CLIENT_DIRS = (".claude", ".codex")
+DEFAULT_SKILL_NAMES = frozenset({"agops-notes"})
 
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
@@ -400,21 +401,35 @@ def _skill_identical(source: Path, dest: Path) -> bool:
     )
 
 
-def install_skills(home: Path | None = None) -> dict[str, str]:
-    """Copy every packaged skill to Claude's and Codex's skill folders, idempotently.
+def install_skills(home: Path | None = None, *, names: Sequence[str] = ()) -> dict[str, str]:
+    """Install named skills or refresh defaults and existing copies in each client.
 
-    A destination whose SKILL.md was written by hand (no `managed-by: agops` marker) is left
-    alone and reported "skipped (unmanaged)"; agops only overwrites its own installs.
+    Each existing managed manifest records the selection of that optional skill for its client.
+    Report manually managed manifests as "skipped (unmanaged)".
     """
+    sources = _packaged_skills()
+    available = {source.name for source in sources}
+    requested = set(names)
+    unknown = requested - available
+    if unknown:
+        raise ValueError(
+            f"Unknown skill names {', '.join(sorted(unknown))}. "
+            f"Choose from {', '.join(sorted(available))}."
+        )
+
     home = (home or default_home()).expanduser()
     results: dict[str, str] = {}
-    for source in _packaged_skills():
+    for source in sources:
+        if requested and source.name not in requested:
+            continue
+        install_missing = bool(requested) or source.name in DEFAULT_SKILL_NAMES
         for client_dir in SKILL_CLIENT_DIRS:
             dest = home / client_dir / "skills" / source.name
             manifest = dest / "SKILL.md"
-            if manifest.exists() and MANAGED_SKILL_MARKER not in manifest.read_text(
-                encoding="utf-8"
-            ):
+            manifest_exists = manifest.exists()
+            if not manifest_exists and not install_missing:
+                continue
+            if manifest_exists and MANAGED_SKILL_MARKER not in manifest.read_text(encoding="utf-8"):
                 results[str(dest)] = "skipped (unmanaged)"
                 continue
             if _skill_identical(source, dest):

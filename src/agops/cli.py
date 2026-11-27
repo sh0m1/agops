@@ -121,7 +121,13 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
 
     skills_parser = commands.add_parser("skills")
     skills_commands = skills_parser.add_subparsers(dest="skills_command", required=True)
-    skills_commands.add_parser("install")
+    skills_install = skills_commands.add_parser("install")
+    skills_install.add_argument(
+        "names",
+        nargs="*",
+        metavar="NAME",
+        help="Install named skills. With no names, install defaults and refresh managed copies.",
+    )
 
     profile_parser = commands.add_parser("profile")
     profile_commands = profile_parser.add_subparsers(dest="profile_command", required=True)
@@ -276,7 +282,7 @@ def dispatch(args: argparse.Namespace) -> Any:
             source = None  # no hub configured: write the static block without preferences
         return {"written": install_adapters(Path(args.path), tools, source)}
     if args.command == "skills":
-        return install_skills()
+        return install_skills(names=args.names)
     hub = Hub.from_environment(args.repo)
     if args.command == "sync":
         return hub.sync()

@@ -1974,6 +1974,63 @@ def test_page_add_without_a_notes_target_uses_the_agops_home(
     assert NotesBridge(hub).recent_pages() == [{"title": "A Title", "path": str(stored)}]
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"<META CHARSET=UTF-8>",
+        b'<meta http-equiv="Content-Type" content="text/html; charset=utf-8">',
+        b"\xef\xbb\xbf",
+    ],
+)
+def test_page_add_accepts_declared_utf8(
+    header: bytes, local_hub: Path, plan_file: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    hub = Hub(local_hub, profile="default")
+    hub.draft_plan(plan_file, "codex", "one")
+    bridge, _ = _pages_vault(hub, tmp_path)
+    source = tmp_path / "flow.html"
+    document = header + "<p>15–25</p>".encode()
+    source.write_bytes(document)
+
+    result = bridge.add_page(source, "shared-plan")
+
+    assert "15–25" in Path(result["vault_path"]).read_text(encoding="utf-8")
+    assert source.read_bytes() == document
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "",
+        '<!-- <meta charset="utf-8"> -->',
+        '<meta charset="windows-1252"><meta charset="utf-8">',
+        "<!--" + "é" * 510 + '--><meta charset="utf-8">',
+        "<!--" + "a" * 985 + '--><meta charset="utf-8">',
+    ],
+    ids=["missing", "comment", "wrong", "late-in-source", "late-in-tagged-copy"],
+)
+def test_page_add_keeps_previous_copy_on_encoding_error(
+    header: str, local_hub: Path, plan_file: Path, fake_home: Path, tmp_path: Path
+) -> None:
+    hub = Hub(local_hub, profile="default")
+    hub.draft_plan(plan_file, "codex", "one")
+    bridge, _ = _pages_vault(hub, tmp_path)
+    source = tmp_path / "flow.html"
+    source.write_text("<p>Earlier version</p>", encoding="utf-8")
+    result = bridge.add_page(source, "shared-plan", title="Airflow – draft", name="flow")
+    stored = Path(result["page"])
+    mirrored = Path(result["vault_path"])
+    previous = stored.read_bytes()
+    assert previous.isascii()
+    assert b"Earlier version" in previous
+
+    source.write_text(header + "<p>15–25</p>", encoding="utf-8")
+    with pytest.raises(ValueError, match=r'flow\.html: Unicode HTML needs <meta charset="utf-8">'):
+        bridge.add_page(source, "shared-plan", name="flow")
+
+    assert stored.read_bytes() == mirrored.read_bytes() == previous
+
+
 def test_page_add_works_on_a_hub_opened_with_an_explicit_repo(
     local_hub: Path, plan_file: Path, fake_home: Path, tmp_path: Path
 ) -> None:

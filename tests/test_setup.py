@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
+from importlib import resources
 from pathlib import Path
 
 import pytest
 from conftest import git, which_for
 
+from agops import cli
 from agops.config import Profiles, save_profiles
 from agops.health import doctor
 from agops.hub import Hub
@@ -64,8 +67,6 @@ def test_managed_instructions_carry_a_command_reference() -> None:
 
 
 def test_managed_instruction_commands_parse_with_the_real_cli() -> None:
-    from agops import cli
-
     parse = cli.build_parser().parse_args
     assert parse(["brief", "--cwd", ".", "--model", "m"]).model == "m"
     assert parse(["session", "--model", "m"]).model == "m"
@@ -125,6 +126,10 @@ def test_setup_without_remote_creates_a_local_hub(
     assert summary["remote"] is None
     assert summary["ok"] is True
     assert summary["policy"] == "created"
+    assert summary["skills"] == {
+        str(_skill_manifest(fake_home, client, "agops-notes").parent): "installed"
+        for client in (".claude", ".codex")
+    }
     assert summary["doctor"]["remote"] is None
     assert (runtime / "memory" / "README.md").exists()
     assert (runtime / "memory" / "policy" / "tiers.yaml").exists()
@@ -335,50 +340,95 @@ def test_setup_claude_memory_toggle(
 # --- install_skills() -----------------------------------------------------------------------
 
 
-def _skill_manifest(home: Path, client: str) -> Path:
-    return home / client / "skills" / "agops-notes" / "SKILL.md"
+OPTIONAL_SKILL_NAMES = ("design-page", "infra-rollout-review")
+PACKAGED_SKILL_NAMES = ("agops-notes", *OPTIONAL_SKILL_NAMES)
 
 
-def test_install_skills_writes_both_clients(fake_home: Path) -> None:
-    result = install_skills(fake_home)
-    claude_manifest = _skill_manifest(fake_home, ".claude")
-    codex_manifest = _skill_manifest(fake_home, ".codex")
-    assert result[str(claude_manifest.parent)] == "installed"
-    assert result[str(codex_manifest.parent)] == "installed"
-    assert "managed-by: agops" in claude_manifest.read_text(encoding="utf-8")
-    assert claude_manifest.read_text(encoding="utf-8") == codex_manifest.read_text(encoding="utf-8")
+def _skill_manifest(home: Path, client: str, skill: str) -> Path:
+    return home / client / "skills" / skill / "SKILL.md"
 
 
-def test_install_skills_second_run_is_unchanged(fake_home: Path) -> None:
-    install_skills(fake_home)
-    result = install_skills(fake_home)
-    assert result[str(_skill_manifest(fake_home, ".claude").parent)] == "unchanged"
-    assert result[str(_skill_manifest(fake_home, ".codex").parent)] == "unchanged"
+def test_skills_install_without_names_installs_the_default(fake_home: Path) -> None:
+    result = cli.dispatch(cli.build_parser().parse_args(["skills", "install"]))
+    assert result == {
+        str(_skill_manifest(fake_home, client, "agops-notes").parent): "installed"
+        for client in (".claude", ".codex")
+    }
+    for client in (".claude", ".codex"):
+        assert {path.name for path in (fake_home / client / "skills").iterdir()} == {"agops-notes"}
 
 
-def test_install_skills_skips_an_unmanaged_file(fake_home: Path) -> None:
-    manifest = _skill_manifest(fake_home, ".claude")
+def test_skills_install_accepts_multiple_names(fake_home: Path) -> None:
+    args = cli.build_parser().parse_args(["skills", "install", *OPTIONAL_SKILL_NAMES])
+    assert cli.dispatch(args) == {
+        str(_skill_manifest(fake_home, client, skill).parent): "installed"
+        for client in (".claude", ".codex")
+        for skill in OPTIONAL_SKILL_NAMES
+    }
+
+
+def test_skills_install_rejects_unknown_names_before_writing(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["agops", "skills", "install", "design-page", "unknown-skill"])
+    with pytest.raises(SystemExit) as exited:
+        cli.main()
+    assert exited.value.code == 1
+    error = capsys.readouterr().err
+    assert "unknown-skill" in error
+    assert all(skill in error for skill in PACKAGED_SKILL_NAMES)
+    assert not list(fake_home.iterdir())
+
+
+@pytest.mark.parametrize("skill", PACKAGED_SKILL_NAMES)
+def test_install_skills_writes_both_clients(fake_home: Path, skill: str) -> None:
+    packaged = (resources.files("agops") / "skills" / skill / "SKILL.md").read_bytes()
+    result = install_skills(fake_home, names=(skill,))
+    claude_manifest = _skill_manifest(fake_home, ".claude", skill)
+    codex_manifest = _skill_manifest(fake_home, ".codex", skill)
+    assert result == {
+        str(claude_manifest.parent): "installed",
+        str(codex_manifest.parent): "installed",
+    }
+    assert b"managed-by: agops" in packaged
+    assert claude_manifest.read_bytes() == packaged
+    assert codex_manifest.read_bytes() == packaged
+
+
+@pytest.mark.parametrize("skill", PACKAGED_SKILL_NAMES)
+def test_install_skills_second_run_is_unchanged(fake_home: Path, skill: str) -> None:
+    install_skills(fake_home, names=(skill,))
+    result = install_skills(fake_home, names=(skill,))
+    assert result[str(_skill_manifest(fake_home, ".claude", skill).parent)] == "unchanged"
+    assert result[str(_skill_manifest(fake_home, ".codex", skill).parent)] == "unchanged"
+
+
+@pytest.mark.parametrize("skill", PACKAGED_SKILL_NAMES)
+def test_install_skills_skips_an_unmanaged_file(fake_home: Path, skill: str) -> None:
+    manifest = _skill_manifest(fake_home, ".claude", skill)
     manifest.parent.mkdir(parents=True)
-    manifest.write_text("---\nname: agops-notes\n---\nMy own skill.\n", encoding="utf-8")
+    manifest.write_text(f"---\nname: {skill}\n---\nMy own skill.\n", encoding="utf-8")
     before = manifest.read_bytes()
 
-    result = install_skills(fake_home)
+    result = install_skills(fake_home, names=(skill,))
     assert result[str(manifest.parent)] == "skipped (unmanaged)"
     assert manifest.read_bytes() == before
-    assert result[str(_skill_manifest(fake_home, ".codex").parent)] == "installed"
+    assert result[str(_skill_manifest(fake_home, ".codex", skill).parent)] == "installed"
 
 
-def test_install_skills_updates_a_stale_managed_file(fake_home: Path) -> None:
-    manifest = _skill_manifest(fake_home, ".codex")
+@pytest.mark.parametrize("skill", PACKAGED_SKILL_NAMES)
+def test_install_skills_updates_a_stale_managed_file(fake_home: Path, skill: str) -> None:
+    packaged = (resources.files("agops") / "skills" / skill / "SKILL.md").read_bytes()
+    manifest = _skill_manifest(fake_home, ".codex", skill)
     manifest.parent.mkdir(parents=True)
     manifest.write_text(
-        "---\nname: agops-notes\nmetadata:\n  managed-by: agops\n---\nOld content.\n",
+        f"---\nname: {skill}\nmetadata:\n  managed-by: agops\n---\nOld content.\n",
         encoding="utf-8",
     )
     result = install_skills(fake_home)
     assert result[str(manifest.parent)] == "installed"
-    assert "Old content." not in manifest.read_text(encoding="utf-8")
-    assert "managed-by: agops" in manifest.read_text(encoding="utf-8")
+    assert manifest.read_bytes() == packaged
+    assert _skill_manifest(fake_home, ".claude", skill).exists() == (skill == "agops-notes")
 
 
 def test_setup_rerun_keeps_an_existing_profiles_notes_target(

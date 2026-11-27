@@ -278,11 +278,21 @@ export function evaluateHook(input, dependencies = {}) {
 
   let state = getState(sessionId);
   if (event === 'SessionStart') {
-    if (!state || input?.source !== 'resume') {
+    const compacted = input.source === 'compact';
+    if (!state || (!compacted && input.source !== 'resume')) {
       state = { ...freshState(cwd), repository: fingerprint(cwd), hubHead: head() };
       addProject(state, cwd, projects);
     }
+    if (compacted) delete state.preferenceDigest;
     putState(sessionId, state);
+    if (compacted) {
+      return {
+        hookSpecificOutput: {
+          hookEventName: 'SessionStart',
+          additionalContext: 'Context compacted. Read the hub brief with your current model ID. If you have a claimed task, read its latest checkpoint.',
+        },
+      };
+    }
     return {};
   }
 

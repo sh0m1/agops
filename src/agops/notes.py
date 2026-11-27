@@ -15,9 +15,11 @@ import os
 import posixpath
 import re
 import tempfile
+from codecs import BOM_UTF8
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -607,6 +609,45 @@ def _page_plans(text: str) -> list[str]:
 _HEAD_OPEN = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
 _DOCTYPE = re.compile(r"<!doctype[^>]*>", re.IGNORECASE)
 _REMOTE_SCRIPT = re.compile(r"<script\b[^>]*\bsrc\s*=\s*[\"']?(?:https?:)?//", re.IGNORECASE)
+_CHARSET_PARAMETER = re.compile(
+    r"""(?:^|;)\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s"']+))""", re.IGNORECASE
+)
+_UTF8_LABELS = {
+    "utf-8",
+    "utf8",
+    "unicode-1-1-utf-8",
+    "unicode11utf8",
+    "unicode20utf8",
+    "x-unicode20utf8",
+}
+
+
+class _PageEncoding(HTMLParser):
+    charset: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta" or self.charset is not None:
+            return
+        metadata = dict(reversed(attrs))
+        charset = metadata.get("charset")
+        if charset is None and (metadata.get("http-equiv") or "").strip().lower() == "content-type":
+            parameter = _CHARSET_PARAMETER.search(metadata.get("content") or "")
+            if parameter:
+                charset = next(value for value in parameter.groups() if value is not None)
+        if charset is not None:
+            self.charset = charset.strip().lower()
+
+
+def _check_page_encoding(data: bytes, source: Path) -> None:
+    if data.isascii() or data.startswith(BOM_UTF8):
+        return
+    encoding = _PageEncoding()
+    encoding.feed(data[:1024].decode("utf-8", errors="ignore"))
+    if encoding.charset not in _UTF8_LABELS:
+        raise ValueError(
+            f'{source}: Unicode HTML needs <meta charset="utf-8"> within the first 1,024 bytes. '
+            "Put it at the start of the page head."
+        )
 
 
 def _tag_page(text: str, plan_id: str, task_id: str | None, title: str | None) -> str:
@@ -626,6 +667,7 @@ def _tag_page(text: str, plan_id: str, task_id: str | None, title: str | None) -
         tags.append(f'<meta name="{PAGE_TASK_META}" content="{html.escape(task_id)}">')
     if title:
         escaped = html.escape(title, quote=False)
+        escaped = escaped.encode("ascii", "xmlcharrefreplace").decode("ascii")
         if _PAGE_TITLE.search(text):
             text = _PAGE_TITLE.sub(lambda _: f"<title>{escaped}</title>", text, count=1)
         else:
@@ -637,7 +679,8 @@ def _tag_page(text: str, plan_id: str, task_id: str | None, title: str | None) -
             glue = "" if opener is _HEAD_OPEN else "\n<head>"
             tail = "" if opener is _HEAD_OPEN else "</head>"
             return text[: found.end()] + glue + block + tail + text[found.end() :]
-    return block + "\n" + text
+    bom = "\ufeff" if text.startswith("\ufeff") else ""
+    return bom + block + "\n" + text.removeprefix(bom)
 
 
 def _vault_root(target: Path) -> Path | None:
@@ -1767,10 +1810,12 @@ class NotesBridge:
             raise ValueError(f"A page must be an existing {PAGE_SUFFIX} file: {source}")
         if source.stat().st_size > MAX_DOC_BYTES:
             raise ValueError(f"Page is larger than {MAX_DOC_BYTES} bytes: {source}")
+        data = source.read_bytes()
         try:
-            text = source.read_text(encoding="utf-8")
+            text = data.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise ValueError(f"Page is not UTF-8 text: {source}") from exc
+        _check_page_encoding(data, source)
         if any(pattern.search(text) for pattern in SECRET_PATTERNS):
             raise ValueError("Page looks like it holds a credential; not stored")
         plan_id = slug(plan_id)
@@ -1792,7 +1837,9 @@ class NotesBridge:
             target = None
         folder, mirrored, vault_folder = self.pages_dir(target)
         destination = folder / f"{plan_id}-{name}{PAGE_SUFFIX}"
-        _atomic_write(destination, _tag_page(text, plan_id, task_id, title))
+        tagged = _tag_page(text, plan_id, task_id, title)
+        _check_page_encoding(tagged.encode("utf-8"), source)
+        _atomic_write(destination, tagged)
         result: dict[str, Any] = {"page": str(destination), "warnings": warnings}
         if target is None or not target.is_dir():
             warnings.append("No notes target is connected; the page is stored but not linked")

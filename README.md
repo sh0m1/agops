@@ -371,14 +371,24 @@ or invalid file is a warning, never a failed render.
 
 ## Skills
 
-`agops setup` installs the packaged `agops-notes` skill for both Claude Code and Codex
-(`~/.claude/skills/` and `~/.codex/skills/`), so either agent can triage the notes vault - see
-"Notes apps" above. Re-run just this step with `agops skills install`, also after an
-upgrade: the skill text ships with the package. It never overwrites a skill directory you
-edited by hand (no `managed-by: agops` marker in its `SKILL.md`); such a directory is reported
-"skipped (unmanaged)" instead. With `todos:` set, the skill also triages
-the todo Inbox and proposes to sweep stray open checkboxes from other notes into it; it changes
-the todo file only after you confirm.
+`agops setup` installs `agops-notes` for Claude Code (`~/.claude/skills/`) and Codex
+(`~/.codex/skills/`). The skill reviews and organizes the notes vault.
+See [Notes apps](#notes-apps-obsidian-logseq-or-any-markdown-folder).
+With `todos:` set, it triages the Inbox and proposes moving stray open checkboxes into it.
+It changes the todo file only after you confirm.
+
+Install either optional skill by name.
+
+- `agops skills install design-page` adds guidance for standalone HTML plans, architecture
+  diagrams, reviews, and multi-step investigations.
+- `agops skills install infra-rollout-review` adds a read-only review workflow for Terraform
+  and GitOps rollouts across repositories or environments.
+
+To install both, run `agops skills install design-page infra-rollout-review`.
+Run `agops skills install` with no names to install the default skill and refresh existing
+managed copies in each client. `agops setup` follows the same rule.
+The installer preserves an existing `SKILL.md` without the `managed-by: agops` marker
+and reports `skipped (unmanaged)`.
 
 ## Tool access order
 

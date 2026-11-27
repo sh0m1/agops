@@ -22,7 +22,7 @@ tiers:
   frontier:
     models: ["*claude-opus-*", "*claude-fable-*", "*claude-mythos-*", "gpt-5.6-pro*"]
   standard:
-    models: ["*claude-sonnet-*", "gpt-5.6-terra*", "gemini-*-flash*"]
+    models: ["*claude-sonnet-*", "gpt-5.6-terra*", "gemini-*-flash*", "gpt-6.2-sol"]
 """
 
 

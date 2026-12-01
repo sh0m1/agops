@@ -360,8 +360,17 @@ class Hub:
         return self._mutate(operation)
 
     def cancel_plan(
-        self, plan_id: str, reason: str, superseded_by: str | None = None
+        self,
+        plan_id: str,
+        reason: str,
+        superseded_by: str | None = None,
+        release_claims: bool = False,
     ) -> dict[str, Any]:
+        """Cancel a plan. It keeps its history and leaves the active plans.
+
+        Live task claims block the cancel, unless `release_claims` is set: then the same
+        event releases them and names the tasks in its `released` field.
+        """
         plan_id = slug(plan_id)
         validate_content(reason, "reason.md")
         if superseded_by is not None:
@@ -378,12 +387,17 @@ class Hub:
             if plan_state.completed or plan_state.cancelled:
                 finished = "completed" if plan_state.completed else "cancelled"
                 raise ValueError(f"Plan is already {finished}: {plan_id}")
-            if any(task.actively_claimed() for task in plan_state.tasks.values()):
+            claimed = sorted(
+                task_id for task_id, task in plan_state.tasks.items() if task.actively_claimed()
+            )
+            if claimed and not release_claims:
                 raise ValueError("Release active task claims before cancelling the plan")
             event = self._base_event("plan_cancelled", "human", "interactive")
             payload: dict[str, Any] = {"reason": reason}
             if superseded_by is not None:
                 payload["superseded_by"] = superseded_by
+            if claimed:
+                payload["released"] = claimed
             event.update({"plan_id": plan_id, "payload": payload})
             return event, f"hub: cancel plan {plan_id}"
 

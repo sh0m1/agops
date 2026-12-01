@@ -102,7 +102,15 @@ this checkout — for Claude Code in `~/.claude/settings.json` under `hooks`, fo
 { "type": "command", "command": "node \"$HOME/path/to/agops/hooks/agops-hook.mjs\"", "timeout": 10 }
 ```
 
-Register it for `SessionStart`, `PostToolUse`, `Stop`, `SessionEnd`, and `UserPromptSubmit`. On
+Register it for `SessionStart`, `PostToolUse`, `Stop`, `SessionEnd`, and `UserPromptSubmit`.
+The `PostToolUse` matcher must include the agops tools and, for Claude, the `Artifact` tool:
+
+- Claude Code: `Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|Artifact|mcp__agops__.*`
+- Codex: `Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|mcp__agops__.*`
+
+The hook records task claims (`mcp__agops__*`), registered pages, and Artifact URLs for each agent
+session. `agops sessions` reads these records. Without the extra matcher entries, the session
+overview shows no pages, no Artifacts, and no claims for the session. On
 `Stop` it blocks once when the session edited files in a registered project without recording
 anything in the hub, and releases after one continuation so it cannot loop; an agent that has
 nothing durable to record ends its message with `Hub impact: none — <reason>`. On
@@ -116,6 +124,91 @@ Routing resolves through the hub's registered projects, so run `agops project re
 [--workspace NAME]` for the repositories you want watched. A hook defect never blocks a session:
 errors are reported and the event is allowed. `AGOPS_HOOK_STATE_DIR` overrides where per-session
 state is kept.
+
+## tmux session overview
+
+`agops sessions` shows every Claude and Codex pane in tmux with its plan, task, Jira keys, pages,
+and Artifacts. The hook (see above) captures the data per agent session.
+
+| Command | Use |
+|---|---|
+| `agops sessions list` | One line per agent pane. `--json` adds the full documents. |
+| `agops sessions show [TARGET]` | Details of one pane. `TARGET` is a pane id (`%21`), a target (`0:5`), or a session id. Default: this pane. |
+| `agops sessions pick [--pane P] [--dry-run]` | fzf list of agent panes and open plans with previews, for a tmux popup. The cursor starts on the pane under the popup, or on `--pane`. `--dry-run` builds the list without fzf and prints the time. |
+| `agops sessions link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P] [--agent claude\|codex --session ID]` | Link the pane to a plan, task, or Jira keys. A manual link wins over claims. `--clear` removes it. |
+| `agops sessions labels` | Set the `@agops_link` pane option on every agent pane. |
+
+Bind the picker in `~/.tmux.conf` (needs tmux 3.3 or later for `-T`):
+
+```tmux
+bind a display-popup -E -w 90% -h 85% -T " agent sessions " "agops sessions pick"
+```
+
+The picker opens in normal mode, so plain letters are commands, as in vim. `/` or `i` starts a
+search. In a search, letters type text and `esc` returns to normal mode with the filter kept. A
+second `esc` clears the filter, and a third `esc` (or `q`) closes the picker.
+
+The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
+is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
+pane" lists each open plan that no pane shows, active plans first. `j` and `k` skip the group line.
+The preview of a plan row shows its tasks with their status. On a plan row, `enter` opens the plan
+note, because there is no pane to jump to.
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `g` / `G` | Move down or up, go to the first or last pane (`ctrl-j` / `ctrl-k` also work in a search) |
+| `enter` | Jump to the pane |
+| `l` or `o` | Go into the details of the pane |
+| `J` | Open the Jira issue |
+| `n` | Open the plan note in Obsidian |
+| `L` | Link or clear plan, task, and Jira keys |
+| `D` | Cancel the plan of the row (asks first) |
+| `r` | Refresh Jira now |
+| `/` or `i` | Search |
+| `ctrl-d` / `ctrl-u`, `ctrl-e` / `ctrl-y` | Scroll the preview by half a page or by one line |
+| `esc`, `q` | Back, close |
+
+`D` cancels the plan of the selected row; it does not delete it. A small list asks first, with the
+cursor on `keep`; `esc` or `q` also keeps the plan. The list names the live claims of the plan, and
+the cancel ends them in the same hub event. A cancelled plan leaves the active plans, the brief,
+and the picker. Its history and note stay. If the plan of a pane is only a guess, the list says so.
+`D` is refused inside an agent session (`AGOPS_AGENT_SESSION`), the same as `agops plan cancel`.
+
+In the details, the right side keeps the lines of the preview and gets a cursor. The cursor
+stops on the lines that open something: the plan and task, the `cwd` line (the pane), Jira keys,
+pages, Artifacts, plan docs, and todos. It skips headings, blank lines, and titles. The left side
+shows the session list and the full text of the line under the cursor (the full path, URL, Jira
+summary, or todo).
+
+| Key | Action |
+|---|---|
+| `j` / `k`, `g` / `G` | Move between the rows |
+| `enter`, `l`, or `o` | Open the row: open the plan note, jump to the pane (`cwd`), open the Jira issue, the file, or the URL |
+| `tab` | Mark rows, so that `enter` or `y` uses all of them |
+| `y` | Copy the path, URL, Jira key, folder, or todo text (`pbcopy` and a tmux buffer) |
+| `/` or `i` | Search the rows |
+| `h`, `esc` | Back to the session list, on the same pane |
+| `q` | Close the picker |
+
+The preview uses color. `agops sessions show` also uses color when it writes to a terminal. Set
+`NO_COLOR` to turn color off.
+
+To show the link in the pane border, append `#{?@agops_link, · #{qh:@agops_link},}` to your pane
+label format. Refresh the label when a pane gets focus:
+
+```tmux
+set -g focus-events on
+set-hook -g pane-focus-in 'run-shell -b "agops sessions labels >/dev/null 2>&1"'
+```
+
+Jira status comes from a cache in `~/.cache/agops/jira`. An entry expires after 15 minutes. The
+picker reads the cache and refreshes it in the background through `acli`, so it never waits for
+Jira. If `acli` is missing or logged out, the preview shows a short hint. Set the Jira site and
+project keys in the profile (`~/.config/agops/config.json`):
+
+```json
+{ "jira": { "site": "example.atlassian.net", "projects": ["ABC", "XYZ"] } }
+```
 
 ## Team hub and private sessions
 
@@ -227,7 +320,8 @@ agops plan approve my-plan
 ```
 
 `agops plan cancel my-plan --reason "..."` retires a plan, active or still a draft; it is
-interactive like approval. Add `--superseded-by other-plan` when a newer plan replaces it: the old
+interactive like approval. It fails while a task has a live claim; `--release-claims` ends those
+claims in the same event. Add `--superseded-by other-plan` when a newer plan replaces it: the old
 note then links the new plan, and the new note has a `Replaces:` line. Two optional task fields only change how notes read: `summary`, a
 one-line gist shown first when the task is unfolded (otherwise the first sentences of `notes`
 or `instructions` are), and `phase`, which groups a plan note's tasks into sections in the order the

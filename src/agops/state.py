@@ -94,6 +94,13 @@ class State:
             plan.cancelled = True
             plan.cancelled_at = occurred_at
             plan.superseded_by = payload.get("superseded_by")
+            # A cancel with release_claims ends the live claims in the same event.
+            for released in payload.get("released", []):
+                task = plan.tasks.setdefault(released, TaskState())
+                task.status = "ready"
+                task.owner = None
+                task.session = None
+                task.lease_until = None
             return
         task_id = event.get("task_id")
         if not task_id:

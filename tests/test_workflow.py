@@ -156,3 +156,28 @@ def test_a_draft_plan_can_be_cancelled_once(hub_repo: Path, plan_file: Path) -> 
         hub.cancel_plan("shared-plan", "again")
     with pytest.raises(ValueError, match="Unknown plan"):
         hub.cancel_plan("missing-plan", "nope")
+
+
+def test_cancel_with_a_live_claim_needs_release_claims(
+    hub_repo: Path, plan_file: Path, project_paths: tuple[Path, Path, Path]
+) -> None:
+    hub = Hub(hub_repo)
+    activate(hub, plan_file)
+    hub.claim_task("shared-plan", "first", "codex", "one", project_paths[0])
+    with pytest.raises(ValueError, match="Release active task claims"):
+        hub.cancel_plan("shared-plan", "stop")
+    event = hub.cancel_plan("shared-plan", "stop", release_claims=True)
+    assert event["payload"] == {"reason": "stop", "released": ["first"]}
+    plan = load_state(hub_repo).plans["shared-plan"]
+    assert plan.cancelled
+    task = plan.tasks["first"]
+    assert (task.status, task.owner, task.session, task.lease_until) == ("ready", None, None, None)
+    with pytest.raises(ValueError, match="not active"):
+        hub.checkpoint_task("shared-plan", "first", "codex", "one", "late", [])
+
+
+def test_cancel_without_live_claims_has_no_released_field(hub_repo: Path, plan_file: Path) -> None:
+    hub = Hub(hub_repo)
+    activate(hub, plan_file)
+    event = hub.cancel_plan("shared-plan", "stop", release_claims=True)
+    assert event["payload"] == {"reason": "stop"}

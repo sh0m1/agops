@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import tempfile
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 MODEL_ENV = "AGOPS_MODEL"
 HOME_ENV = "AGOPS_HOME"
@@ -74,3 +77,179 @@ def resolve_model(session: str | None, explicit: str | None = None) -> str | Non
         if record:
             return record.model
     return None
+
+
+# Link records: one local file per agent session (Claude Code or Codex) that ties the session
+# to a plan, a task, pages, Artifacts and Jira keys. The agent hook writes them; `agops
+# sessions` reads them and joins them with the live tmux panes. They are never committed.
+
+LINK_VERSION = 1
+LINK_AGENTS = ("claude", "codex")
+# Precedence for the effective plan and task, highest first. Title and cwd guesses are made
+# at read time only and are never stored.
+LINK_SOURCES = ("manual", "claim", "page")
+LINK_LIST_LIMIT = 20
+LINK_KEEP_DAYS = 14
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def links_dir() -> Path:
+    return state_root() / "links"
+
+
+def _safe(value: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in value) or "session"
+
+
+def link_path(agent: str, session: str) -> Path:
+    return links_dir() / f"{_safe(agent)}-{_safe(session)}.json"
+
+
+def new_link(agent: str, session: str) -> dict[str, Any]:
+    now = _now()
+    return {
+        "version": LINK_VERSION,
+        "agent": agent,
+        "session": session,
+        "cwd": None,
+        "project": None,
+        "tmux": None,
+        "plan": None,
+        "task": None,
+        "source": None,
+        "sources": {},
+        "pages": [],
+        "artifacts": [],
+        "jira": [],
+        "started_at": now,
+        "updated_at": now,
+        "ended_at": None,
+    }
+
+
+def _valid_link(data: Any) -> bool:
+    return (
+        isinstance(data, dict)
+        and data.get("agent") in LINK_AGENTS
+        and isinstance(data.get("session"), str)
+        and bool(data["session"])
+    )
+
+
+def read_link(agent: str, session: str) -> dict[str, Any] | None:
+    try:
+        data = json.loads(link_path(agent, session).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if _valid_link(data) else None
+
+
+def resolve_link(record: dict[str, Any]) -> dict[str, Any]:
+    """Set the effective `plan`, `task` and `source` from the stored sources by precedence."""
+    sources = record.get("sources") or {}
+    record["plan"] = record["task"] = record["source"] = None
+    for source in LINK_SOURCES:
+        entry = sources.get(source)
+        if isinstance(entry, dict) and entry.get("plan"):
+            record["plan"] = entry["plan"]
+            record["task"] = entry.get("task")
+            record["source"] = source
+            break
+    return record
+
+
+def set_link_source(
+    record: dict[str, Any], source: str, plan: str | None, task: str | None = None
+) -> dict[str, Any]:
+    """Store one source's plan and task (none clears it) and resolve the effective link."""
+    if source not in LINK_SOURCES:
+        raise ValueError(f"Unknown link source: {source}")
+    sources = dict(record.get("sources") or {})
+    if plan:
+        sources[source] = {"plan": plan, "task": task, "at": _now()}
+    else:
+        sources.pop(source, None)
+    record["sources"] = sources
+    return resolve_link(record)
+
+
+def add_jira(record: dict[str, Any], keys: list[str], source: str) -> dict[str, Any]:
+    """Add Jira keys, newest first, without duplicates, up to the list limit."""
+    if not keys:
+        return record
+    now = _now()
+    fresh = [{"key": key, "source": source, "at": now} for key in dict.fromkeys(keys)]
+    known = {entry["key"] for entry in fresh}
+    kept = [entry for entry in record.get("jira") or [] if entry.get("key") not in known]
+    record["jira"] = (fresh + kept)[:LINK_LIST_LIMIT]
+    return record
+
+
+def remove_jira(record: dict[str, Any], keys: list[str] | None = None) -> dict[str, Any]:
+    """Remove the given Jira keys, or every key when none are given."""
+    drop = set(keys or [])
+    record["jira"] = [
+        entry for entry in record.get("jira") or [] if drop and entry.get("key") not in drop
+    ]
+    return record
+
+
+def write_link(record: dict[str, Any]) -> Path:
+    """Write a link record atomically: a temp file in the same folder, then a rename."""
+    if not _valid_link(record):
+        raise ValueError("A link record needs an agent (claude or codex) and a session id")
+    record["version"] = LINK_VERSION
+    record["updated_at"] = _now()
+    path = link_path(record["agent"], record["session"])
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    handle, temp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(record, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+        os.replace(temp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temp)
+        raise
+    return path
+
+
+def list_links() -> list[dict[str, Any]]:
+    """Every readable link record, newest update first."""
+    folder = links_dir()
+    if not folder.is_dir():
+        return []
+    records: list[dict[str, Any]] = []
+    for path in folder.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if _valid_link(data):
+            records.append(data)
+    return sorted(records, key=lambda record: str(record.get("updated_at") or ""), reverse=True)
+
+
+def prune_links(keep_days: int = LINK_KEEP_DAYS, now: datetime | None = None) -> int:
+    """Remove ended records older than `keep_days`; return how many were removed."""
+    folder = links_dir()
+    if not folder.is_dir():
+        return 0
+    cutoff = (now or datetime.now(UTC)) - timedelta(days=keep_days)
+    removed = 0
+    for path in folder.glob("*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ended = data.get("ended_at") if isinstance(data, dict) else None
+            if not ended:
+                continue
+            if datetime.fromisoformat(str(ended).replace("Z", "+00:00")) < cutoff:
+                path.unlink()
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed

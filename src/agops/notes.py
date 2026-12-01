@@ -17,11 +17,13 @@ import re
 import tempfile
 from codecs import BOM_UTF8
 from collections import Counter
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
 
 import yaml
 
@@ -1666,6 +1668,80 @@ def _week_starts(today: date, weeks: int) -> list[date]:
     return [monday - timedelta(days=7 * offset) for offset in range(weeks)]
 
 
+def _doc_folders(
+    sources: list[tuple[str | None, str]], root: Path, warnings: list[str]
+) -> Iterator[tuple[str, Path, str, str]]:
+    """Each usable docs folder as (raw, source, vault folder, label).
+
+    A mapping names the folder; a list entry is named after the folder itself. A folder
+    that is missing or overlaps the notes folder is skipped with a warning.
+    """
+    for name, raw in sources:
+        source = Path(raw).expanduser().resolve()
+        if not source.is_dir():
+            warnings.append(f"docs: {raw} is not a folder")
+            continue
+        if source.is_relative_to(root) or root.is_relative_to(source):
+            warnings.append(f"docs: {raw} overlaps the notes folder")
+            continue
+        yield raw, source, name or _workspace_dir(source.name), name or source.name
+
+
+def _doc_files(source: Path) -> list[Path]:
+    """Markdown, pages and diagrams under `source`; dot files and symlinks are skipped."""
+    files: list[Path] = []
+    for directory, dirnames, filenames in os.walk(source):
+        dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
+        for filename in sorted(filenames):
+            file = Path(directory) / filename
+            suffix = file.suffix.lower()
+            if filename.startswith(".") or file.is_symlink() or suffix not in DOC_SUFFIXES:
+                continue
+            files.append(file)
+    return files
+
+
+def _doc_renames(files: list[Path], source: Path, label: str) -> dict[str, str]:
+    """The vault name of each Markdown file, keyed by its path inside `source`."""
+    renamed: dict[str, str] = {}
+    for file in files:
+        if file.suffix.lower() == ".md":
+            inner = file.relative_to(source).as_posix()
+            renamed[inner] = _doc_name(inner, label)
+    return renamed
+
+
+def _doc_entry(file: Path, relative: str, text: str) -> dict[str, Any]:
+    """The index entry of one doc, page or diagram; `relative` is its vault path."""
+    suffix = file.suffix.lower()
+    plans: list[str] = []
+    tasks: list[str] = []
+    if suffix == PAGE_SUFFIX:
+        kind = "page"
+        found = _PAGE_TITLE.search(text)
+        title = " ".join(html.unescape(found.group(1)).split()) if found else ""
+        plans = _page_plans(text)
+        tasks = _page_meta(text, PAGE_TASK_META)
+    elif suffix == ".md":
+        kind = "doc"
+        headings = (line[2:].strip() for line in text.splitlines() if line.startswith("# "))
+        title = next(headings, "")
+    else:
+        kind = "diagram"
+        title = file.stem.removesuffix(".drawio") + (" (draw.io)" if suffix == ".drawio" else "")
+    return {
+        "relative": relative,
+        "kind": kind,
+        "title": title or file.stem,
+        "stem": file.stem,
+        "tail": f"{file.parent.name}/{file.name}",
+        "group": posixpath.dirname(relative)[len(DOCS_DIR) + 1 :],
+        "modified": datetime.fromtimestamp(file.stat().st_mtime).date(),
+        "plans": plans,
+        "tasks": tasks,
+    }
+
+
 class NotesBridge:
     def __init__(self, hub: Hub) -> None:
         self.hub = hub
@@ -1895,6 +1971,70 @@ class NotesBridge:
                 )
             )
         return [page for _, page in sorted(found, key=lambda item: item[0], reverse=True)[:limit]]
+
+    def plan_docs(self, plan_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+        """Docs, pages and diagrams of each plan, read-only from the configured docs folders.
+
+        The entries and the matching are the same as in a sync, but nothing is copied.
+        `path` is the source file and `vault_path` is the copy that a sync makes.
+        """
+        wanted = [str(plan_id) for plan_id in dict.fromkeys(plan_ids) if plan_id]
+        result: dict[str, list[dict[str, Any]]] = {plan_id: [] for plan_id in wanted}
+        try:
+            target = self.target()
+        except ValueError:  # an explicit --repo hub has no notes profile
+            target = None
+        if target is None or not target.is_dir() or not wanted:
+            return result
+        settings, _ = _load_settings(target, create=False)
+        docs: list[dict[str, Any]] = []
+        for _raw, source, folder, label in _doc_folders(settings["docs"], target.resolve(), []):
+            files = _doc_files(source)
+            renamed = _doc_renames(files, source, label)
+            for file in files:
+                inner = file.relative_to(source).as_posix()
+                relative = f"{DOCS_DIR}/{folder}/{renamed.get(inner, inner)}"
+                try:
+                    if file.stat().st_size > MAX_DOC_BYTES:
+                        continue
+                    text = (
+                        file.read_text(encoding="utf-8", errors="replace")
+                        if file.suffix.lower() in {".md", PAGE_SUFFIX}
+                        else ""
+                    )
+                except OSError:
+                    continue
+                if any(pattern.search(text) for pattern in SECRET_PATTERNS):
+                    continue
+                entry = _doc_entry(file, relative, text)
+                entry["path"] = str(file)
+                entry["vault_path"] = str(target / relative)
+                docs.append(entry)
+        context = _Context(
+            docs=docs, plan_ids=[str(summary["id"]) for summary in self.hub.list_plans()]
+        )
+        for plan_id in wanted:
+            try:
+                result[plan_id] = context.plan_docs(load_plan(self.hub.root, plan_id))
+            except ValueError:  # an unknown plan id has no docs
+                continue
+        return result
+
+    def plan_note_url(self, plan_id: str) -> str | None:
+        """An obsidian:// link to the plan's note; None outside a vault or without a note."""
+        try:
+            target = self.target()
+            if target is None or not target.is_dir():
+                return None
+            vault = _vault_root(target)
+            note = self._locate_plan(target, self._sidecar(target), plan_id)
+        except (OSError, ValueError):
+            return None
+        if vault is None or note is None:
+            return None
+        relative = note.resolve().relative_to(vault).as_posix().removesuffix(".md")
+        query = urlencode({"vault": vault.name, "file": relative}, quote_via=quote)
+        return f"obsidian://open?{query}"
 
     def _sidecar(self, target: Path) -> dict[str, Any]:
         path = target / SIDECAR
@@ -2784,17 +2924,7 @@ class NotesBridge:
         docs: list[dict[str, Any]] = []
         root = target.resolve()
         claimed: dict[str, str] = {}
-        for name, raw in sources:
-            source = Path(raw).expanduser().resolve()
-            if not source.is_dir():
-                warnings.append(f"docs: {raw} is not a folder")
-                continue
-            if source.is_relative_to(root) or root.is_relative_to(source):
-                warnings.append(f"docs: {raw} overlaps the notes folder")
-                continue
-            # A mapping names the folder; a list entry is named after the folder itself.
-            folder = name or _workspace_dir(source.name)
-            label = name or source.name
+        for raw, source, folder, label in _doc_folders(sources, root, warnings):
             if folder in claimed:
                 warnings.append(
                     f"docs: {raw} and {claimed[folder]} are both mirrored into "
@@ -2802,20 +2932,8 @@ class NotesBridge:
                     "(give the folders names in a mapping)"
                 )
             claimed.setdefault(folder, raw)
-            files: list[Path] = []
-            for directory, dirnames, filenames in os.walk(source):
-                dirnames[:] = sorted(name for name in dirnames if not name.startswith("."))
-                for filename in sorted(filenames):
-                    file = Path(directory) / filename
-                    suffix = file.suffix.lower()
-                    if filename.startswith(".") or file.is_symlink() or suffix not in DOC_SUFFIXES:
-                        continue
-                    files.append(file)
-            renamed: dict[str, str] = {}
-            for file in files:
-                if file.suffix.lower() == ".md":
-                    inner = file.relative_to(source).as_posix()
-                    renamed[inner] = _doc_name(inner, label)
+            files = _doc_files(source)
+            renamed = _doc_renames(files, source, label)
             for file in files:
                 suffix = file.suffix.lower()
                 inner = file.relative_to(source).as_posix()
@@ -2852,38 +2970,7 @@ class NotesBridge:
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(data)
                 produced[relative] = digest
-                plans: list[str] = []
-                tasks: list[str] = []
-                if suffix == PAGE_SUFFIX:
-                    kind = "page"
-                    found = _PAGE_TITLE.search(text)
-                    title = " ".join(html.unescape(found.group(1)).split()) if found else ""
-                    plans = _page_plans(text)
-                    tasks = _page_meta(text, PAGE_TASK_META)
-                elif suffix == ".md":
-                    kind = "doc"
-                    headings = (
-                        line[2:].strip() for line in text.splitlines() if line.startswith("# ")
-                    )
-                    title = next(headings, "")
-                else:
-                    kind = "diagram"
-                    title = file.stem.removesuffix(".drawio") + (
-                        " (draw.io)" if suffix == ".drawio" else ""
-                    )
-                docs.append(
-                    {
-                        "relative": relative,
-                        "kind": kind,
-                        "title": title or file.stem,
-                        "stem": file.stem,
-                        "tail": f"{file.parent.name}/{file.name}",
-                        "group": posixpath.dirname(relative)[len(DOCS_DIR) + 1 :],
-                        "modified": datetime.fromtimestamp(file.stat().st_mtime).date(),
-                        "plans": plans,
-                        "tasks": tasks,
-                    }
-                )
+                docs.append(_doc_entry(file, relative, text))
         for relative in sorted(set(known) - set(produced)):
             path = target / relative
             if path.is_file() and not path.is_symlink():

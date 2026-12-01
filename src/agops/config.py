@@ -103,3 +103,24 @@ def resolve_repo(explicit: str | None = None, home: Path | None = None) -> Resol
         root = Path(profiles.profiles[profiles.default]["repo"]).expanduser()
         return Resolution(profiles.default, root, "default")
     return Resolution("default", profile_runtime("default", home), "legacy")
+
+
+JIRA_PROJECT = re.compile(r"^[A-Z][A-Z0-9]{1,19}$")
+
+
+def active_profile(home: Path | None = None) -> dict[str, Any]:
+    """The settings of the profile this process uses: AGOPS_PROFILE, else the default."""
+    profiles = load_profiles(home)
+    name = os.environ.get(PROFILE_ENV, "").strip() or profiles.default
+    return dict(profiles.profiles.get(name or "", {}))
+
+
+def jira_settings(home: Path | None = None) -> dict[str, Any]:
+    """The active profile's `jira` block, {site, projects}; valid project keys only."""
+    raw = active_profile(home).get("jira")
+    raw = raw if isinstance(raw, dict) else {}
+    projects = [
+        str(project) for project in raw.get("projects") or [] if JIRA_PROJECT.match(str(project))
+    ]
+    site = str(raw["site"]).strip().removeprefix("https://").strip("/") if raw.get("site") else None
+    return {"site": site or None, "projects": list(dict.fromkeys(projects))}

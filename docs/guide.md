@@ -87,6 +87,9 @@ Soft limit 500 bytes per body (a warning is printed, the entry is still stored).
 
 Only `global` + `preference` is written into instruction files. Scoped preferences reach
 agents through the brief and the hook (`hooks/agops-hook.mjs`).
+Register the hook with a `PostToolUse` matcher that includes `mcp__agops__.*` (Codex and Claude)
+and `Artifact` (Claude). The hook records claims, pages, and Artifact URLs for each agent
+session, and `agops sessions` shows them. See the README for the exact matcher strings.
 
 ### Scopes and resolution
 
@@ -217,7 +220,7 @@ plan draft ──> draft (rev 1) ──approve──> active ──last task don
                   │                          │  ^
                   │                          │  └── approve of a later revision
                   └──cancel──> cancelled <───┘
-                                         (cancel needs all claims released)
+                         (cancel needs all claims released, or --release-claims)
 ```
 
 - `draft`: has revisions but no approval. No task is claimable.
@@ -347,14 +350,14 @@ appearance. `summary` is the one-line gist, otherwise the first sentences of `no
 ```sh
 agops plan draft FILE.yaml [--actor A] [--session S]
 agops plan approve PLAN [--revision N] [--yes]       # default: latest revision
-agops plan cancel PLAN --reason TEXT [--superseded-by OTHER] [--yes]
+agops plan cancel PLAN --reason TEXT [--superseded-by OTHER] [--release-claims] [--yes]
 agops plan list
 agops plan show PLAN [--revision N] [--task TASK] [--full]
 ```
 
 `approve` and `cancel` prompt `Type its id:` on a TTY; without a TTY they need `--yes`.
-`cancel` fails while any task has a live claim (release first), and fails for a plan that is
-already completed or cancelled. A never-approved draft can be cancelled.
+`cancel` fails while any task has a live claim (release first, or pass `--release-claims` to end
+the claims in the same event), and fails for a plan that is already completed or cancelled. A never-approved draft can be cancelled.
 
 `show` is compact by default (goal cut to 300 chars, `Completed: N of M`, open tasks with
 acceptance). `--task` prints one task in full. `--full` and `--json` print the whole
@@ -603,6 +606,39 @@ Check with `agops policy show` (tiers plus the current session's tier) and
 without a TTY and via MCP). When `tiers.yaml` is missing, tier checks are skipped.
 Once a session is declared, the brief hides tasks of other tiers and counts them.
 
+### tmux session overview
+
+`agops sessions list|show|pick|link|labels` shows each agent pane in tmux with its plan, task, Jira
+keys, pages, and Artifacts. Bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
+"agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
+`enter` jumps to the pane, `l` or `o` goes into the details of the pane, `J` opens the Jira issue,
+`n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `D` cancels the
+plan of the row (after a confirm list that starts on `keep`), and `r` refreshes Jira. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
+`ctrl-d`/`ctrl-u` and `ctrl-e`/`ctrl-y` scroll the colored preview. `NO_COLOR` turns color off.
+
+The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no
+target), or on `sessions pick --pane P`. Below the panes, the group "Plans without a live pane"
+lists each open plan that no pane shows; `j`/`k` skip the group line, and the preview of a plan
+row shows its tasks. `D` cancels a plan, not deletes it: the cancel ends the live claims of the
+plan in the same event (as `plan cancel --release-claims`), and it is refused under
+`AGOPS_AGENT_SESSION`. When the link of a pane names a cancelled plan, the pane drops that plan and
+keeps its pages, Artifacts, and Jira keys.
+
+In the details, the right side keeps the lines of the preview and gets a cursor. The cursor stops
+on each line that opens something: the plan and task, the `cwd` line (the pane), a Jira key, a
+page, an Artifact, a plan doc, or a todo; `j`/`k` skip headings, blank lines, and titles. The left
+side shows the session list and the full text of the line under the cursor. `enter`, `l`, or `o`
+opens the line (the `cwd` line jumps to the pane), `tab` marks lines, `y` copies the path, URL,
+key, folder, or todo text with `pbcopy` and to a tmux buffer, `h` or `esc` goes back to the session
+list, and `q` closes the picker.
+
+`agops sessions link PLAN [--task T] [--jira KEY ...]` sets a manual link that wins over claims;
+`--clear` removes it. `agops sessions labels` writes the `@agops_link` pane option, which a pane
+border format can show with `#{?@agops_link, · #{qh:@agops_link},}`. A tmux `pane-focus-in` hook
+(with `focus-events on`) keeps the label fresh. The Jira block of the profile, `jira: {site,
+projects}`, enables the Jira column. The cache is `~/.cache/agops/jira` with a 15-minute TTL, and
+it refreshes through `acli`. See the README for the full setup.
+
 ---
 
 ## 9. File formats
@@ -644,6 +680,7 @@ may also follow. `--repo PATH` before the subcommand selects a hub path explicit
 | `task ready\|claim\|checkpoint\|block\|unblock\|release\|complete` | see [section 6](#6-tasks) | `claim` also takes `--cwd DIR` (default `.`) and `--allow-tier-mismatch`. |
 | `run` | `[--plan P --task T] [--cwd D] [--model ID] [--actor N] TOOL [args]` | |
 | `notes connect\|status\|review\|sync\|resolve\|disconnect` | see [section 7](#7-notes-vault-and-docs-folders) | |
+| `sessions list\|show\|pick\|link\|labels` | `show [TARGET]`, `pick [--dry-run]`, `link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P]` | tmux agent pane overview; see [section 8](#8-sessions-actors-models-tiers). |
 | `page add` | `FILE --plan P [--task T] [--title X] [--slug S]` | |
 | `migrate-remember` | `PATH --project ID [--actor A]` | Imports a `.remember` journal's `*.md` into one `archive` entry of that project; a rerun supersedes the previous import. |
 

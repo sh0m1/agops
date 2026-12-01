@@ -14,7 +14,7 @@
 // than a knowledge-store push.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -256,6 +256,334 @@ function freshState(cwd) {
   };
 }
 
+// Link records: one local file per agent session that `agops sessions` joins with the live
+// tmux panes. The format follows src/agops/sessions.py; keep the two in step. Capture never
+// stores prompt text, and any failure is silent so it cannot disturb the session.
+
+const LINK_SOURCES = ['manual', 'claim', 'page'];
+const LINK_LIST_LIMIT = 20;
+const LINK_SESSION_OPTION = '@agops_link_session';
+const LINK_LABEL_OPTION = '@agops_link';
+const TASK_TOOL = /(?:^|__)hub_(?:claim|checkpoint|complete|heartbeat)_task$/;
+const PAGE_TOOL = /(?:^|__)hub_add_page$/;
+const TASK_COMMAND = /\bagops\b[^\n|;&]*?\btask\s+(?:claim|checkpoint|complete|heartbeat)\s+([\w.-]+)\s+([\w.-]+)/g;
+const PAGE_COMMAND = /\bagops\b[^\n|;&]*?\bpage\s+add\s+("[^"]+"|'[^']+'|\S+)([^\n|;&]*)/g;
+const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifact\/[\w-]+/;
+const PAGE_TITLE = /<title[^>]*>([\s\S]*?)<\/title>/i;
+const FAILED_RESPONSE = /\\?"ok\\?"\s*:\s*false|\\?"isError\\?"\s*:\s*true|(?:^|\\n|")agops: /;
+
+function linkRoot() {
+  const configured = process.env.AGOPS_STATE_DIR;
+  const base = configured
+    ? path.resolve(configured.replace(/^~(?=$|\/)/, HOME))
+    : path.join(HOME, '.local', 'state', 'agops');
+  return path.join(base, 'links');
+}
+
+const safeName = (value) => String(value).replace(/[^A-Za-z0-9_-]/g, '_') || 'session';
+
+function linkFile(agent, session) {
+  return path.join(linkRoot(), `${safeName(agent)}-${safeName(session)}.json`);
+}
+
+function nowIso() {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function readLink(agent, session) {
+  try {
+    const data = JSON.parse(readFileSync(linkFile(agent, session), 'utf8'));
+    return data?.agent === agent && data?.session === session ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLink(record) {
+  const file = linkFile(record.agent, record.session);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = path.join(path.dirname(file), `.${path.basename(file, '.json')}.${process.pid}.tmp`);
+  writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  renameSync(temp, file);
+}
+
+export function newLink(agent, session) {
+  const now = nowIso();
+  return {
+    version: 1,
+    agent,
+    session,
+    cwd: null,
+    project: null,
+    tmux: null,
+    plan: null,
+    task: null,
+    source: null,
+    sources: {},
+    pages: [],
+    artifacts: [],
+    jira: [],
+    started_at: now,
+    updated_at: now,
+    ended_at: null,
+  };
+}
+
+export function resolveLink(record) {
+  record.plan = record.task = record.source = null;
+  for (const source of LINK_SOURCES) {
+    const entry = record.sources?.[source];
+    if (entry?.plan) {
+      record.plan = entry.plan;
+      record.task = entry.task || null;
+      record.source = source;
+      break;
+    }
+  }
+  return record;
+}
+
+function setLinkSource(record, source, plan, task) {
+  record.sources = { ...(record.sources || {}), [source]: { plan, task: task || null, at: nowIso() } };
+  return resolveLink(record);
+}
+
+function pushNewest(list, entry, identity) {
+  const kept = (list || []).filter((item) => item?.[identity] !== entry[identity]);
+  return [entry, ...kept].slice(0, LINK_LIST_LIMIT);
+}
+
+function addJiraKeys(record, keys, source) {
+  const at = nowIso();
+  for (const key of [...keys].reverse()) record.jira = pushNewest(record.jira, { key, source, at }, 'key');
+}
+
+export function linkLabel(record) {
+  if (!record?.plan) return '';
+  let text = record.task ? `${record.plan}/${record.task}` : record.plan;
+  const key = record.jira?.find((item) => item?.key)?.key;
+  if (key) text += ` · ${key}`;
+  return text;
+}
+
+// Claude Code and Codex both keep transcripts under their own home folder.
+export function agentOf(input) {
+  const transcript = String(input?.transcript_path || '');
+  if (/[\\/]\.codex[\\/]/.test(transcript)) return 'codex';
+  if (/[\\/]\.claude[\\/]/.test(transcript)) return 'claude';
+  if (process.env.CLAUDE_PROJECT_DIR) return 'claude';
+  return input?.tool_name === 'apply_patch' ? 'codex' : 'claude';
+}
+
+function hubPlanIds() {
+  try {
+    return readdirSync(path.join(HUB_ROOT, 'memory', 'plans'), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
+}
+
+// Jira projects come from the agops profile (`jira.projects`). Without them no key matches,
+// so task ids such as TASK-14 never pass for Jira keys.
+function configuredJiraProjects() {
+  const config = path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, '.config'), 'agops', 'config.json');
+  try {
+    const data = JSON.parse(readFileSync(config, 'utf8'));
+    const name = process.env.AGOPS_PROFILE || data.default || 'default';
+    const projects = data.profiles?.[name]?.jira?.projects || data.jira?.projects || [];
+    return projects.filter((project) => typeof project === 'string' && /^[A-Z][A-Z0-9]{1,19}$/.test(project));
+  } catch {
+    return [];
+  }
+}
+
+export function jiraKeys(text, projects) {
+  if (!text || !projects?.length) return [];
+  const pattern = new RegExp(`\\b(?:${projects.join('|')})-\\d+\\b`, 'g');
+  return [...new Set(String(text).match(pattern) || [])];
+}
+
+// Keys from the `acli jira` parts of a shell command only. Other parts of the same
+// command line, such as `echo OPS-1` after `&&`, do not add keys.
+export function acliJiraKeys(command, projects) {
+  const parts = String(command || '').split(/&&|\|\||[;|\n]/);
+  return [...new Set(parts.filter((part) => /\bacli\s+jira\b/.test(part)).flatMap((part) => jiraKeys(part, projects)))];
+}
+
+// The plan a page belongs to: an agops-plan meta tag that names a known plan, else the
+// longest known plan id that the file name starts with.
+export function pagePlan(file, text, planIds) {
+  const known = new Set(planIds);
+  for (const match of String(text || '').matchAll(/<meta\s+name=["']agops-plan["']\s+content=["']([^"']+)["']/gi)) {
+    if (known.has(match[1])) return match[1];
+  }
+  const stem = path.basename(file).replace(/\.html?$/i, '');
+  const named = planIds.filter((id) => stem === id || stem.startsWith(`${id}-`));
+  return named.sort((a, b) => b.length - a.length)[0] || null;
+}
+
+function readPage(file, readText) {
+  let text = null;
+  try {
+    text = readText(file).slice(0, 65536);
+  } catch {
+    text = null;
+  }
+  const title = PAGE_TITLE.exec(text || '')?.[1]?.replace(/\s+/g, ' ').trim() || path.basename(file);
+  return { entry: { path: file, title, at: nowIso() }, text };
+}
+
+// Drops heredoc bodies and keeps the rest of the line that opens each heredoc.
+export function withoutHeredocs(command) {
+  return command.replace(/<<-?[ \t]*(['"]?)(\w+)\1([^\n]*)\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g, ' $3');
+}
+
+function unquote(value) {
+  return value.replace(/^(["'])(.*)\1$/, '$2');
+}
+
+// A path argument as the shell sees it: an unquoted `~` and an unquoted or double-quoted
+// `$HOME` become the home folder. A relative path resolves against the session cwd.
+function shellPath(value, cwd) {
+  const plain = value
+    .replace(/^~(?=$|\/)/, HOME)
+    .replace(/^("?)\$(?:HOME|\{HOME\})(?=$|\/|")/, (_, quote) => quote + HOME);
+  return path.resolve(cwd, unquote(plain));
+}
+
+function responseText(response) {
+  if (typeof response === 'string') return response;
+  try {
+    return JSON.stringify(response ?? '');
+  } catch {
+    return '';
+  }
+}
+
+function tmuxRun(args) {
+  try {
+    return execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).trim();
+  } catch {
+    return '';
+  }
+}
+
+// Update the link record from one hook event. Returns the record when it changed.
+export function captureLink(input, event, cwd, dependencies = {}) {
+  const sessionId = input?.session_id;
+  if (!sessionId || !event) return null;
+  const agent = dependencies.agent || agentOf(input);
+  const read = dependencies.readLink || readLink;
+  const write = dependencies.writeLink || writeLink;
+  const tmux = dependencies.tmux || tmuxRun;
+  const readText = dependencies.readText || ((file) => readFileSync(file, 'utf8'));
+  const planIds = dependencies.planIds || hubPlanIds;
+  const jiraProjects = dependencies.jiraProjects || configuredJiraProjects;
+  const env = dependencies.env || process.env;
+  // Only Claude panes get labels from the hook; `agops sessions labels` covers Codex.
+  const pane = agent === 'claude' && env.TMUX && env.TMUX_PANE ? env.TMUX_PANE : null;
+
+  const existing = read(agent, sessionId);
+  let record = existing ? structuredClone(existing) : null;
+  const before = linkLabel(record);
+  let changed = false;
+  const ensure = () => {
+    record ||= newLink(agent, sessionId);
+    changed = true;
+    return record;
+  };
+  const addPage = (file, plan, task) => {
+    const { entry, text } = readPage(file, readText);
+    ensure().pages = pushNewest(record.pages, entry, 'path');
+    const target = plan === undefined ? pagePlan(file, text, planIds()) : plan;
+    if (!target) return;
+    const kept = record.sources?.page?.plan === target ? record.sources.page.task : null;
+    setLinkSource(record, 'page', target, task || kept);
+  };
+
+  if (event === 'SessionStart') {
+    ensure();
+    record.cwd = cwd;
+    record.ended_at = null;
+    if (dependencies.project !== undefined) record.project = dependencies.project;
+    if (env.TMUX && env.TMUX_PANE) record.tmux = { socket: String(env.TMUX).split(',')[0], pane: env.TMUX_PANE };
+    // After /clear the same pane starts a new session: keep its plan, task and Jira keys.
+    if (input.source === 'clear' && pane && !existing) {
+      const [previousAgent, previousSession] = tmux(['show-options', '-pqv', '-t', pane, LINK_SESSION_OPTION]).split(':');
+      const carried = previousAgent === agent && previousSession && previousSession !== sessionId
+        ? read(agent, previousSession)
+        : null;
+      if (carried) {
+        record.sources = { ...(carried.sources || {}) };
+        record.jira = [...(carried.jira || [])];
+        resolveLink(record);
+      }
+    }
+  } else if (event === 'SessionEnd') {
+    if (!record) return null;
+    ensure().ended_at = nowIso();
+  } else if (event === 'UserPromptSubmit') {
+    const keys = jiraKeys(input.prompt, jiraProjects());
+    if (keys.length) addJiraKeys(ensure(), keys, 'prompt');
+  } else if (event === 'PostToolUse') {
+    const tool = String(input.tool_name || '');
+    const toolInput = input.tool_input || {};
+    const ok = !FAILED_RESPONSE.test(responseText(input.tool_response));
+    if (TASK_TOOL.test(tool)) {
+      if (ok && toolInput.plan_id && toolInput.task_id) {
+        setLinkSource(ensure(), 'claim', String(toolInput.plan_id), String(toolInput.task_id));
+      }
+    } else if (PAGE_TOOL.test(tool)) {
+      if (ok && toolInput.plan_id && typeof toolInput.file_path === 'string') {
+        addPage(path.resolve(cwd, toolInput.file_path), String(toolInput.plan_id), toolInput.task_id ? String(toolInput.task_id) : null);
+      }
+    } else if (tool === 'Bash' && typeof toolInput.command === 'string') {
+      // A heredoc body is data, such as a test file, and a parsed plan must exist in the hub.
+      const command = withoutHeredocs(toolInput.command);
+      if (ok && /\bagops\b/.test(command)) {
+        const known = new Set(planIds());
+        for (const match of command.matchAll(TASK_COMMAND)) {
+          if (known.has(match[1])) setLinkSource(ensure(), 'claim', match[1], match[2]);
+        }
+        for (const match of command.matchAll(PAGE_COMMAND)) {
+          const plan = unquote(/--plan[ =](\S+)/.exec(match[2])?.[1] || '');
+          const task = /--task[ =](\S+)/.exec(match[2])?.[1];
+          if (known.has(plan)) addPage(shellPath(match[1], cwd), plan, task ? unquote(task) : null);
+        }
+      }
+      const keys = acliJiraKeys(command, jiraProjects());
+      if (keys.length) addJiraKeys(ensure(), keys, 'acli');
+    } else if (tool === 'Artifact') {
+      const url = ARTIFACT_URL.exec(responseText(input.tool_response))?.[0];
+      if (url && (toolInput.action || 'publish') === 'publish' && !toolInput.asset) {
+        const file = typeof toolInput.file_path === 'string' ? path.resolve(cwd, toolInput.file_path) : null;
+        const title = (file && readPage(file, readText).entry.title) || toolInput.title || url;
+        ensure().artifacts = pushNewest(record.artifacts, { url, title, path: file, at: nowIso() }, 'url');
+      }
+    } else if (/^(?:Edit|Write|MultiEdit|apply_patch)$/.test(tool)) {
+      for (const file of absoluteToolPaths(toolInput, cwd).filter((value) => /\.html?$/i.test(value))) {
+        if (readPage(file, readText).text !== null) addPage(file, undefined, null);
+      }
+    }
+  }
+
+  if (!changed || !record) return null;
+  record.updated_at = nowIso();
+  write(record);
+  if (pane) {
+    const label = linkLabel(record);
+    if (event === 'SessionStart') tmux(['set-option', '-p', '-t', pane, LINK_SESSION_OPTION, `${agent}:${sessionId}`]);
+    if (event === 'SessionEnd' && input.reason !== 'clear') {
+      tmux(['set-option', '-pu', '-t', pane, LINK_LABEL_OPTION]);
+    } else if (label !== before || event === 'SessionStart') {
+      tmux(label ? ['set-option', '-p', '-t', pane, LINK_LABEL_OPTION, label] : ['set-option', '-pu', '-t', pane, LINK_LABEL_OPTION]);
+    }
+  }
+  return record;
+}
+
 export function evaluateHook(input, dependencies = {}) {
   const projects = dependencies.projects || registeredProjects();
   const getState = dependencies.loadState || loadState;
@@ -395,13 +723,32 @@ async function readInput() {
   return text ? JSON.parse(text) : {};
 }
 
+// Runs apart from evaluateHook, so a capture defect never changes the guard's result.
+function captureFromHook(input, projects) {
+  const event = input?.hook_event_name;
+  if (!input?.session_id || !event) return;
+  const cwd = path.resolve(input.cwd || process.cwd());
+  const dependencies = {};
+  if (event === 'SessionStart') dependencies.project = projectForPath(cwd, projects || registeredProjects())?.id ?? null;
+  captureLink(input, event, cwd, dependencies);
+}
+
 async function main() {
   let result = {};
+  let input = null;
+  let projects = null;
   try {
-    result = evaluateHook(await readInput());
+    input = await readInput();
+    projects = registeredProjects();
+    result = evaluateHook(input, { projects });
   } catch (error) {
     // Never block a session on a hook defect.
     result = { systemMessage: `agops hook error, allowing the event: ${error.message}` };
+  }
+  try {
+    captureFromHook(input, projects);
+  } catch {
+    // Link capture is best effort.
   }
   if (result.decision === 'block') {
     process.stdout.write(JSON.stringify({ decision: 'block', reason: result.reason }));

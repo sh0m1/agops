@@ -1,0 +1,1692 @@
+"""Join the live tmux agent panes with their link records, the hub, plan docs and todos.
+
+A pane belongs to an agent session when `tmux-agent-status` marked it: Claude Code panes
+carry the session id in `@claude_session`; Codex panes carry the first 29 characters of the
+session id in `@codex_session` and at the end of the pane title. The link record of that
+session (see `sessions.py`) gives the plan, task, pages, Artifacts and Jira keys. A pane
+with no linked plan gets a guess from its title or its cwd project; a guess is marked and
+never stored.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from . import jira as jira_cache
+from .config import jira_settings
+from .sessions import (
+    LINK_LIST_LIMIT,
+    add_jira,
+    list_links,
+    new_link,
+    read_link,
+    remove_jira,
+    resolve_link,
+    set_link_source,
+    write_link,
+)
+from .state import PlanState, load_plan, load_state
+from .views import task_status
+
+if TYPE_CHECKING:
+    from .hub import Hub
+
+Runner = Callable[..., subprocess.CompletedProcess]
+# Every tmux call goes through this runner unless one is passed; tests replace it.
+TMUX_RUNNER: Runner = subprocess.run
+# The picker runs fzf and the system opener through these; tests replace them.
+FZF_RUNNER: Runner = subprocess.run
+OPEN_RUNNER: Runner = subprocess.run
+OPENER = "open" if sys.platform == "darwin" else "xdg-open"
+# y in the details copies with this command when it exists, and always to a tmux buffer.
+COPY_RUNNER: Runner = subprocess.run
+COPIER = "pbcopy"
+
+PANE_FIELDS = (
+    "pane",
+    "target",
+    "window",
+    "command",
+    "cwd",
+    "title",
+    "claude_session",
+    "claude_title",
+    "codex_session",
+)
+PANE_FORMAT = "\t".join(
+    (
+        "#{pane_id}",
+        "#{session_name}:#{window_index}.#{pane_index}",
+        "#{window_name}",
+        "#{pane_current_command}",
+        "#{pane_current_path}",
+        "#{pane_title}",
+        "#{@claude_session}",
+        "#{@claude_title}",
+        "#{@codex_session}",
+    )
+)
+CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
+LABEL_OPTION = "@agops_link"
+LINK_SESSION_OPTION = "@agops_link_session"
+OPEN_STATUSES = frozenset({"active", "draft"})
+GUESS_MIN_SHARED = 2
+STOPWORDS = frozenset(
+    {
+        "and",
+        "the",
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "all",
+        "new",
+        "plan",
+        "plans",
+        "design",
+        "review",
+        "work",
+        "task",
+        "tasks",
+        "session",
+        "fix",
+        "add",
+        "update",
+        "via",
+        "per",
+        "not",
+        "its",
+    }
+)
+TODO_LIMIT = 6
+DOC_LIMIT = 12
+
+
+@dataclass(frozen=True)
+class Pane:
+    pane: str
+    target: str
+    window: str
+    command: str
+    cwd: str
+    title: str
+    claude_session: str = ""
+    claude_title: str = ""
+    codex_session: str = ""
+
+    @property
+    def agent(self) -> str | None:
+        if self.claude_session:
+            return "claude"
+        if self.command == "codex" or self.codex_session:
+            return "codex"
+        return None
+
+    @property
+    def codex_prefix(self) -> str | None:
+        """The leading part of the Codex session id that tmux-agent-status put on the pane."""
+        if self.codex_session:
+            return self.codex_session.removesuffix("...") or None
+        found = CODEX_MARKER.search(self.title)
+        return found.group(1) if found else None
+
+    @property
+    def session(self) -> str | None:
+        return self.claude_session or self.codex_prefix
+
+    @property
+    def name(self) -> str:
+        """A short human name: the Claude session title, else the pane title, else the window."""
+        if self.claude_title:
+            return self.claude_title
+        title = self.title
+        if self.agent == "codex" and title.startswith("codex | "):
+            parts = title.split(" | ")
+            title = parts[1] if len(parts) > 2 else title
+        # Claude Code prefixes its pane title with a status glyph.
+        title = re.sub(r"^[^\w(\[]+\s*", "", title).strip()
+        return title or self.window
+
+
+def tmux(*args: str, runner: Runner | None = None) -> str | None:
+    """Run tmux; return stdout, or None when tmux is missing, not running or fails."""
+    try:
+        result = (runner or TMUX_RUNNER)(
+            ["tmux", *args], check=False, text=True, capture_output=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def parse_panes(output: str) -> list[Pane]:
+    panes: list[Pane] = []
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if len(fields) != len(PANE_FIELDS):
+            continue
+        panes.append(Pane(**dict(zip(PANE_FIELDS, fields, strict=True))))
+    return panes
+
+
+def list_panes(runner: Runner | None = None) -> list[Pane]:
+    """Every tmux pane on the current server, or none when tmux does not answer."""
+    output = tmux("list-panes", "-a", "-F", PANE_FORMAT, runner=runner)
+    return parse_panes(output) if output else []
+
+
+def agent_panes(panes: Iterable[Pane]) -> list[Pane]:
+    return [pane for pane in panes if pane.agent and pane.session]
+
+
+def find_pane(query: str, panes: Iterable[Pane]) -> Pane | None:
+    """The agent pane with this pane id (%21) or target (0:5 or 0:5.1)."""
+    for pane in agent_panes(panes):
+        if query in {pane.pane, pane.target, pane.target.rsplit(".", 1)[0]}:
+            return pane
+    return None
+
+
+def merge_records(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """One record from several of the same session (a Codex record keyed by the pane's
+    session prefix next to the full record the hook wrote). The newest wins per field."""
+    ordered = sorted(records, key=lambda record: str(record.get("updated_at") or ""))
+    merged = dict(ordered[-1])
+    sources: dict[str, Any] = {}
+    for kind in ("pages", "artifacts", "jira"):
+        seen: dict[str, dict[str, Any]] = {}
+        identity = {"pages": "path", "artifacts": "url", "jira": "key"}[kind]
+        for record in ordered:
+            for entry in record.get(kind) or []:
+                if isinstance(entry, dict) and entry.get(identity):
+                    seen[str(entry[identity])] = entry
+        merged[kind] = sorted(seen.values(), key=lambda e: str(e.get("at") or ""), reverse=True)[
+            :LINK_LIST_LIMIT
+        ]
+    for record in ordered:
+        for source, entry in (record.get("sources") or {}).items():
+            current = sources.get(source)
+            if isinstance(entry, dict) and (
+                current is None or str(entry.get("at") or "") >= str(current.get("at") or "")
+            ):
+                sources[source] = entry
+    merged["sources"] = sources
+    full = [record["session"] for record in ordered if len(record["session"]) > 29]
+    if full:
+        merged["session"] = full[-1]
+    return resolve_link(merged)
+
+
+def match_record(pane: Pane, records: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The link record of the pane's agent session, if one exists."""
+    if pane.agent == "claude":
+        found = [
+            record
+            for record in records
+            if record["agent"] == "claude" and record["session"] == pane.claude_session
+        ]
+        return found[0] if found else None
+    prefix = pane.codex_prefix
+    if pane.agent != "codex" or not prefix:
+        return None
+    found = [
+        record
+        for record in records
+        if record["agent"] == "codex"
+        and (record["session"].startswith(prefix) or prefix.startswith(record["session"]))
+    ]
+    if not found:
+        return None
+    return found[0] if len(found) == 1 else merge_records(found)
+
+
+def tokens(text: str) -> set[str]:
+    words = re.split(r"[^a-z0-9]+", text.lower())
+    return {word for word in words if len(word) >= 3 and word not in STOPWORDS}
+
+
+@dataclass
+class PlanInfo:
+    id: str
+    title: str
+    status: str
+    projects: frozenset[str]
+    tasks: dict[str, str]
+    words: frozenset[str]
+
+
+def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
+    """Every plan with its status, projects and task titles; open plans get guess words."""
+    infos: dict[str, PlanInfo] = {}
+    for summary in hub.list_plans():
+        plan_id = str(summary["id"])
+        try:
+            plan = load_plan(hub.root, plan_id)
+        except ValueError:
+            continue
+        scope = plan.get("scope") or {}
+        projects = {str(project) for project in scope.get("projects") or []}
+        tasks: dict[str, str] = {}
+        for task in plan.get("tasks") or []:
+            if isinstance(task, dict) and task.get("id"):
+                tasks[str(task["id"])] = str(task.get("title") or "")
+                if task.get("project"):
+                    projects.add(str(task["project"]))
+        title = str(summary.get("title") or plan.get("title") or "")
+        infos[plan_id] = PlanInfo(
+            id=plan_id,
+            title=title,
+            status=str(summary.get("status") or ""),
+            projects=frozenset(projects),
+            tasks=tasks,
+            words=frozenset(tokens(plan_id) | tokens(title)),
+        )
+    return infos
+
+
+def guess_from_title(title: str, plans: dict[str, PlanInfo]) -> str | None:
+    """The open plan that shares the most words with the title: at least two, and no tie."""
+    words = tokens(title)
+    if not words:
+        return None
+    scored = sorted(
+        (
+            (len(words & info.words), info.id)
+            for info in plans.values()
+            if info.status in OPEN_STATUSES
+        ),
+        reverse=True,
+    )
+    if not scored or scored[0][0] < GUESS_MIN_SHARED:
+        return None
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        return None
+    return scored[0][1]
+
+
+def guess_from_project(project: str | None, plans: dict[str, PlanInfo]) -> str | None:
+    """The only active plan that lists the project, else the only open one."""
+    if not project:
+        return None
+    for statuses in ({"active"}, OPEN_STATUSES):
+        found = [
+            info.id
+            for info in plans.values()
+            if info.status in statuses and project in info.projects
+        ]
+        if len(found) == 1:
+            return found[0]
+        if len(found) > 1:
+            return None
+    return None
+
+
+def label_for(entry: dict[str, Any]) -> str:
+    """The short pane label: `plan/task · KEY`, with `?` after a guessed plan."""
+    plan = entry.get("plan")
+    if not plan:
+        return ""
+    text = f"{plan}/{entry['task']}" if entry.get("task") else str(plan)
+    if entry.get("guess"):
+        text += "?"
+    keys = [item["key"] for item in entry.get("jira") or [] if item.get("key")]
+    if keys:
+        text += f" · {keys[0]}"
+    return text
+
+
+def _home(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home) :] if path == home or path.startswith(home + "/") else path
+
+
+class SessionView:
+    """Builds the joined view; one instance caches hub reads for one command."""
+
+    def __init__(self, hub: Hub, runner: Runner | None = None) -> None:
+        self.hub = hub
+        self.runner = runner
+        self._plans: dict[str, PlanInfo] | None = None
+        self._projects: dict[str, str | None] = {}
+
+    @property
+    def plans(self) -> dict[str, PlanInfo]:
+        if self._plans is None:
+            self._plans = plan_infos(self.hub)
+        return self._plans
+
+    def project_for(self, cwd: str) -> str | None:
+        if cwd not in self._projects:
+            project: str | None = None
+            if cwd and Path(cwd).is_dir():
+                try:
+                    project, _ = self.hub.project_for_path(Path(cwd))
+                except OSError:
+                    project = None
+            self._projects[cwd] = project
+        return self._projects[cwd]
+
+    def entry(self, pane: Pane, record: dict[str, Any] | None) -> dict[str, Any]:
+        """One pane joined with its record, or with a guess when no plan is linked."""
+        record = resolve_link(dict(record)) if record else None
+        project = (
+            (record or {}).get("project")
+            or self.project_for(pane.cwd)
+            or self.project_for(str((record or {}).get("cwd") or ""))
+        )
+        entry: dict[str, Any] = {
+            "pane": pane.pane,
+            "target": pane.target,
+            "agent": pane.agent,
+            "session": (record or {}).get("session") or pane.session,
+            "name": pane.name,
+            "cwd": pane.cwd,
+            "project": project,
+            "linked": record is not None,
+            "plan": None,
+            "task": None,
+            "source": None,
+            "guess": False,
+            "pages": (record or {}).get("pages") or [],
+            "artifacts": (record or {}).get("artifacts") or [],
+            "jira": (record or {}).get("jira") or [],
+        }
+        linked = self.plans.get(str((record or {}).get("plan") or ""))
+        if record and record.get("plan") and not (linked and linked.status == "cancelled"):
+            entry.update(plan=record["plan"], task=record.get("task"), source=record["source"])
+        else:  # no plan, or a cancelled one: the pages, Artifacts and Jira keys stay
+            guessed = guess_from_title(pane.name, self.plans)
+            source = "title"
+            if guessed is None:
+                guessed, source = guess_from_project(project, self.plans), "cwd"
+            if guessed:
+                entry.update(plan=guessed, source=source, guess=True)
+        info = self.plans.get(entry["plan"] or "")
+        entry["plan_title"] = info.title if info else None
+        entry["plan_status"] = info.status if info else None
+        entry["task_title"] = info.tasks.get(entry["task"] or "") if info else None
+        entry["label"] = label_for(entry)
+        return entry
+
+    def plan_entries(self, shown: Iterable[str]) -> list[dict[str, Any]]:
+        """One entry per open plan that no pane shows: active first, then draft, then by id."""
+        shown = set(shown)  # read the iterable once: it can be a generator
+        hidden = [
+            info
+            for info in self.plans.values()
+            if info.status in OPEN_STATUSES and info.id not in shown
+        ]
+        hidden.sort(key=lambda info: (info.status != "active", info.id))
+        return [plan_entry(info) for info in hidden]
+
+    def entries(
+        self,
+        panes: list[Pane] | None = None,
+        records: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        panes = agent_panes(list_panes(self.runner) if panes is None else panes)
+        records = list_links() if records is None else records
+        return [self.entry(pane, match_record(pane, records)) for pane in panes]
+
+    def enrich(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Add task state, plan docs and linked todos; read-only, once per plan."""
+        from .notes import NotesBridge
+
+        plan_ids = [entry["plan"] for entry in entries if entry.get("plan")]
+        if not plan_ids:
+            return entries
+        bridge = NotesBridge(self.hub)
+        try:
+            docs = bridge.plan_docs(plan_ids)
+        except (OSError, ValueError):
+            docs = {}
+        try:
+            todos, _ = bridge.todo_list()
+        except (OSError, ValueError):
+            todos = None
+        state = load_state(self.hub.root)
+        try:
+            projects = jira_settings()["projects"]
+        except (OSError, ValueError):
+            projects = []
+        for entry in entries:
+            plan_id = entry.get("plan")
+            if not plan_id:
+                continue
+            plan_state = state.plans.get(plan_id) or PlanState(plan_id)
+            task = plan_state.tasks.get(entry.get("task") or "")
+            entry["task_status"] = task.status if task else None
+            entry["task_owner"] = task.owner if task else None
+            info = self.plans.get(plan_id)
+            if entry.get("kind") == "plan" and info is not None:
+                entry["tasks"] = plan_tasks(info, plan_state)
+            entry["docs"] = [
+                {
+                    "kind": doc["kind"],
+                    "title": doc["title"],
+                    "path": doc.get("path"),
+                    "vault_path": doc.get("vault_path"),
+                    "modified": doc["modified"].isoformat()
+                    if isinstance(doc.get("modified"), date)
+                    else doc.get("modified"),
+                }
+                for doc in docs.get(plan_id, [])[:DOC_LIMIT]
+            ]
+            items = todos.for_plan(plan_id) if todos is not None else []
+            entry["jira"] = plan_jira(
+                entry.get("jira") or [],
+                jira_cache.extract_keys(
+                    [info.title, *info.tasks.values()] if info else [], projects
+                ),
+                jira_cache.extract_keys([item.text for item in items], projects),
+            )
+            entry["todos"] = [
+                {"text": item.text, "date": item.date, "line": item.line}
+                for item in sorted(items, key=lambda item: item.date or "", reverse=True)[
+                    :TODO_LIMIT
+                ]
+            ]
+        return entries
+
+    def find(self, query: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """The entry for a pane id (%21), a target (0:5 or 0:5.1) or a session id prefix."""
+        for entry in entries:
+            target = str(entry["target"])
+            if query in {entry["pane"], target, target.rsplit(".", 1)[0]}:
+                return entry
+        found = [
+            entry
+            for entry in entries
+            if query and str(entry.get("session") or "").startswith(query)
+        ]
+        return found[0] if len(found) == 1 else None
+
+
+def plan_entry(info: PlanInfo) -> dict[str, Any]:
+    """An entry for a plan that no pane shows, in the fields of a pane entry.
+
+    Its `pane` is `plan-<id>`: the row id in the picker and the name of its preview file.
+    Pane ids start with %, so the two cannot clash.
+    """
+    return {
+        "kind": "plan",
+        "pane": f"plan-{info.id}",
+        "target": info.status,
+        "agent": "plan",
+        "session": None,
+        "name": info.title or info.id,
+        "cwd": None,
+        "project": None,
+        "linked": False,
+        "plan": info.id,
+        "task": None,
+        "source": None,
+        "guess": False,
+        "pages": [],
+        "artifacts": [],
+        "jira": [],
+        "plan_title": info.title,
+        "plan_status": info.status,
+        "task_title": None,
+        "label": info.id,
+    }
+
+
+def plan_tasks(info: PlanInfo, plan_state: PlanState) -> list[dict[str, Any]]:
+    """The tasks of a plan with their hub status and owner; the tasks of a draft are draft."""
+    tasks = []
+    for task_id, title in info.tasks.items():
+        task = plan_state.tasks.get(task_id)
+        status = task_status(plan_state, task_id)
+        if info.status == "draft" and task is None:
+            status = "draft"
+        owner = task.owner if task and status == "claimed" else None
+        tasks.append({"id": task_id, "title": title, "status": status, "owner": owner})
+    return tasks
+
+
+def plan_jira(
+    session: list[dict[str, Any]], plan: list[str], todo: list[str]
+) -> list[dict[str, Any]]:
+    """The session's Jira keys, then the keys named by the plan and its todos; read-only."""
+    merged = [dict(item) for item in session if item.get("key")]
+    seen = {item["key"] for item in merged}
+    for source, keys in (("plan", plan), ("todo", todo)):
+        for key in keys:
+            if key not in seen:
+                seen.add(key)
+                merged.append({"key": key, "source": source})
+    return merged
+
+
+# Colors for the picker preview and for `sessions show` on a terminal. The palette is
+# Catppuccin Mocha, so the text suits the dark fzf theme; NO_COLOR turns it off.
+STYLES = {
+    "name": "1;38;2;205;214;244",
+    "muted": "38;2;127;132;156",
+    "label": "38;2;147;153;178",
+    "sub": "38;2;166;173;200",
+    "heading": "1;38;2;203;166;247",
+    "rule": "38;2;88;91;112",
+    "plan": "1;38;2;180;190;254",
+    "task": "38;2;148;226;213",
+    "key": "1;38;2;137;180;250",
+    "kind": "38;2;137;220;235",
+    "url": "4;38;2;127;132;156",
+    "claude": "38;2;250;179;135",
+    "codex": "38;2;166;227;161",
+    "green": "38;2;166;227;161",
+    "yellow": "38;2;249;226;175",
+    "blue": "38;2;137;180;250",
+    "red": "38;2;243;139;168",
+}
+STATUS_STYLES = {
+    "green": {"active", "completed", "done", "closed", "resolved", "merged", "approved"},
+    "yellow": {"claimed", "in progress", "in review", "review", "in development", "testing"},
+    "blue": {"ready", "open", "to do", "todo", "backlog", "new", "selected for development"},
+    "red": {"blocked", "failed", "rejected"},
+}
+RULE_WIDTH = 48
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def color_wanted(stream: Any = None) -> bool:
+    """True when the stream is a terminal and NO_COLOR is not set."""
+    stream = stream or sys.stdout
+    return not os.environ.get("NO_COLOR") and bool(getattr(stream, "isatty", lambda: False)())
+
+
+def status_style(status: str) -> str:
+    word = status.strip().lower()
+    return next((style for style, words in STATUS_STYLES.items() if word in words), "muted")
+
+
+WIKI_LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
+MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+TODO_WIDTH = 110
+
+
+def todo_text(text: str, plan: str | None = None, width: int | None = TODO_WIDTH) -> str:
+    """A todo line for the preview: link syntax removed, the plan's own link dropped, short.
+
+    With width None the text is not cut.
+    """
+    text = WIKI_LINK.sub(lambda m: "" if m[1] == plan else (m[2] or m[1]), text)
+    text = MARKDOWN_LINK.sub(r"\1", text).replace("()", "")
+    text = " ".join(text.split())
+    if width is None or len(text) <= width:
+        return text
+    return text[: width - 1].rstrip() + "\u2026"
+
+
+def newest_first(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Plan docs sorted by modification date, newest first."""
+    return sorted(docs, key=lambda doc: str(doc.get("modified") or ""), reverse=True)
+
+
+def _painter(color: bool) -> Callable[[str, str], str]:
+    def paint(style: str, text: str) -> str:
+        return f"\x1b[{STYLES[style]}m{text}\x1b[0m" if color and text else text
+
+    return paint
+
+
+def pane_heading(entry: dict[str, Any], color: bool = False) -> list[str]:
+    """The name line and the meta line (agent, target, pane, session) of one pane.
+
+    For a plan without a pane, the meta line is `plan · <status> · <done>/<all> tasks done`.
+    """
+    paint = _painter(color)
+    if entry.get("kind") == "plan":
+        tasks = entry.get("tasks") or []
+        done = sum(task["status"] == "completed" for task in tasks)
+        status = entry.get("plan_status") or ""
+        meta = [paint("plan", "plan"), paint(status_style(status), status)]
+        meta.append(paint("muted", f"{done}/{len(tasks)} tasks done"))
+        return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
+    meta = [paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])]
+    meta += [paint("muted", part) for part in (entry["target"], entry["pane"])]
+    if entry.get("session"):
+        meta.append(paint("muted", str(entry["session"])[:8]))
+    return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
+
+
+@dataclass(frozen=True)
+class DetailItem:
+    """What one row of the details opens (enter) and copies (y).
+
+    `kind` is pane (jump), note (the vault plan note), jira, path, url or none.
+    `full` holds the lines for the Selected block on the left.
+    """
+
+    kind: str
+    target: str
+    copy: str
+    full: tuple[str, ...]
+
+
+Row = tuple[str, DetailItem | None]
+
+
+def detail_rows(
+    entry: dict[str, Any],
+    jira: dict[str, dict[str, Any]] | None = None,
+    color: bool = False,
+    site: str | None = None,
+) -> list[Row]:
+    """The lines of one pane below its name and meta lines, for the preview and the details.
+
+    A line that opens something carries its DetailItem. Headings, blank lines and the
+    title and source lines carry None, so that the cursor in the details skips them.
+    With color, the text is the same, with ANSI colors and a rule after each heading.
+    """
+    jira = jira or {}
+    paint = _painter(color)
+
+    def label(name: str) -> str:
+        return paint("label", f"{name:<9}")
+
+    def heading(title: str) -> list[Row]:
+        rule = " " + "─" * max(RULE_WIDTH - len(title) - 1, 3) if color else ""
+        return [("", None), (paint("heading", title) + paint("rule", rule), None)]
+
+    def state(text: str, style: str | None = None) -> str:
+        return paint(style or status_style(text), f"[{text}]")
+
+    def hint(text: str) -> str:
+        return paint("muted", text)
+
+    rows: list[Row] = []
+    plan = entry.get("plan")
+    note_hint = hint("enter opens the plan note in the vault; y copies the id")
+    if plan:
+        line = label("plan") + paint("plan", plan)
+        if entry.get("plan_status"):
+            line += "  " + state(entry["plan_status"])
+        if entry.get("guess"):
+            line += "  " + paint("yellow", f"(guess from {entry['source']})")
+        title = entry.get("plan_title") or ""
+        full = [line, *([label("title") + title] if title else [])]
+        shown_source = entry.get("source") and not entry.get("guess")
+        full += [label("source") + entry["source"]] if shown_source else []
+        rows.append((line, DetailItem("note", plan, plan, (*full, "", note_hint))))
+        if title:
+            rows.append((" " * 9 + paint("sub", title), None))
+        if entry.get("task"):
+            line = label("task") + paint("task", entry["task"])
+            status = entry.get("task_status") or ""
+            owner = f" by {entry['task_owner']}" if entry.get("task_owner") else ""
+            if status or owner:
+                line += "  " + state((status + owner).strip(), status_style(status))
+            title = entry.get("task_title") or ""
+            full = [line, *([label("title") + title] if title else [])]
+            task = f"{plan}/{entry['task']}"
+            rows.append((line, DetailItem("note", plan, task, (*full, "", note_hint))))
+            if title:
+                rows.append((" " * 9 + paint("sub", title), None))
+        if shown_source:
+            rows.append((label("source") + paint("muted", entry["source"]), None))
+    else:
+        rows.append(
+            (
+                label("plan")
+                + paint("muted", "(none; link one with L or `agops sessions link <plan>`)"),
+                None,
+            )
+        )
+    if entry.get("tasks"):
+        rows += heading("Tasks")
+    for task in entry.get("tasks") or []:
+        status = task["status"]
+        owner = f" by {task['owner']}" if task.get("owner") else ""
+        line = (
+            f"  {paint(status_style(status), f'{status:<9}')} "
+            f"{paint('task', task['id'])}  {task['title']}"
+        )
+        full = [label("task") + paint("task", task["id"]), label("title") + task["title"]]
+        full += [label("status") + state(status + owner, status_style(status))]
+        full += ["", note_hint]
+        copy = f"{plan}/{task['id']}"
+        rows.append((line, DetailItem("note", str(plan), copy, tuple(full))))
+    if entry.get("kind") != "plan":
+        agent = paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])
+        project = "  " + paint("muted", f"({entry['project']})") if entry.get("project") else ""
+        cwd = label("cwd") + _home(entry["cwd"]) + project
+        full = [
+            label("pane") + f"{entry['target']}  {paint('muted', entry['pane'])}",
+            label("agent") + agent,
+            cwd,
+            "",
+            hint("enter jumps to this pane and closes the popup; y copies the folder"),
+        ]
+        rows.append((cwd, DetailItem("pane", entry["pane"], entry["cwd"], tuple(full))))
+    if entry.get("jira"):
+        rows += heading("Jira")
+    for item in entry.get("jira") or []:
+        key = item["key"]
+        cached = jira.get(key) or {}
+        problem = cached.get("hint") or ""
+        status_text = cached.get("status") or ""
+        status = paint(status_style(status_text), status_text) if status_text else ""
+        note = paint("muted" if problem == "refreshing" else "red", problem)
+        parts = (status, cached.get("summary") or "", note)
+        origin = item.get("source") or "-"
+        line = (
+            "  "
+            + paint("key", key)
+            + " " * max(14 - len(key), 1)
+            + "  ".join(part for part in parts if part)
+            + ("  " + paint("muted", f"({origin})") if origin in {"plan", "todo"} else "")
+        )
+        url = jira_cache.browse_url(key, site) if site else None
+        full = [label("key") + paint("key", key)]
+        full += [label("status") + status] if status_text else []
+        full += [label("summary") + cached["summary"]] if cached.get("summary") else []
+        full += [label("assignee") + cached["assignee"]] if cached.get("assignee") else []
+        full += [label("source") + origin]
+        full += [label("url") + paint("url", url)] if url else []
+        full += [label("note") + note] if problem else []
+        full += ["", hint("enter opens the issue; y copies the key")]
+        rows.append((line, DetailItem("jira", key, key, tuple(full))))
+    if entry.get("pages"):
+        rows += heading("Pages (this session)")
+    for page in entry.get("pages") or []:
+        title = page.get("title") or Path(page["path"]).name
+        added = str(page.get("at") or "")
+        full = [label("page") + title, label("path") + _home(page["path"])]
+        full += [label("added") + added] if added else []
+        full += ["", hint("enter opens the page; y copies the path")]
+        line = f"  {paint('muted', added[:10])}  {title}"
+        rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
+    if entry.get("artifacts"):
+        rows += heading("Artifacts")
+    for artifact in entry.get("artifacts") or []:
+        title = artifact.get("title") or ""
+        url = artifact["url"]
+        full = [label("artifact") + (title or "-"), label("url") + paint("url", url)]
+        full += ["", hint("enter opens the Artifact; y copies the URL")]
+        line = "  " + "  ".join(part for part in (title, paint("url", url)) if part)
+        rows.append((line, DetailItem("url", url, url, tuple(full))))
+    if entry.get("docs"):
+        rows += heading("Plan docs")
+    for doc in newest_first(entry.get("docs") or []):
+        path = doc.get("path") or doc.get("vault_path") or ""
+        modified = str(doc.get("modified") or "")
+        full = [label(doc["kind"]) + doc["title"]]
+        full += [label("path") + _home(path)] if path else []
+        if doc.get("vault_path") and doc["vault_path"] != path:
+            full.append(label("vault") + _home(doc["vault_path"]))
+        full += [label("modified") + modified] if modified else []
+        full += ["", hint("enter opens the file; y copies the path")]
+        line = (
+            f"  {paint('muted', f'{modified:<10}')}  "
+            f"{paint('kind', f'{doc["kind"]:<7}')} {doc['title']}"
+        )
+        rows.append((line, DetailItem("path" if path else "none", path, path, tuple(full))))
+    if entry.get("todos"):
+        rows += heading("Todos")
+    for todo in entry.get("todos") or []:
+        day = str(todo.get("date") or "")
+        whole = todo_text(todo["text"], plan, width=None)
+        full = [whole, ""]
+        full += [label("date") + day] if day else []
+        full += [label("line") + str(todo["line"])] if todo.get("line") else []
+        full += ["", hint("enter opens the plan note; y copies the text")]
+        line = f"  {paint('muted', f'{day:<10}')}  {todo_text(todo['text'], plan)}"
+        item = DetailItem("note" if plan else "none", plan or "", whole, tuple(full))
+        rows.append((line, item))
+    return rows
+
+
+def render(
+    entry: dict[str, Any], jira: dict[str, dict[str, Any]] | None = None, color: bool = False
+) -> str:
+    """The details of one pane, for `sessions show` and the picker preview."""
+    rows = detail_rows(entry, jira, color)
+    return "\n".join([*pane_heading(entry, color), "", *(line for line, _ in rows)]) + "\n"
+
+
+def detail_lines(rows: list[Row]) -> list[str]:
+    """One fzf line per row of the details: an id, a tab, then the line of `render`.
+
+    The id of a row that opens something is its item number. The id of another row is
+    `s:<down>:<up>`: the moves from it to the nearest row below or above that opens
+    something, so that j and k skip it (see `skip_script`).
+    """
+    stops = [index for index, (_, item) in enumerate(rows) if item is not None]
+    lines = []
+    for index, (text, item) in enumerate(rows):
+        if item is not None:
+            field = str(stops.index(index))
+        else:
+            below = next((stop - index for stop in stops if stop > index), None)
+            above = next((index - stop for stop in reversed(stops) if stop < index), None)
+            down = ["down"] * below if below else ["up"] * (above or 0)
+            up = ["up"] * above if above else ["down"] * (below or 0)
+            field = f"s:{'+'.join(down)}:{'+'.join(up)}"
+        lines.append(f"{field}\t{text}")
+    return lines
+
+
+def skip_script(direction: str) -> str:
+    """The fzf transform that moves on from a row that opens nothing, after a move.
+
+    It reads the moves from the row id (see `detail_lines`). While a filter is on, the
+    rows are a subset and the moves do not apply, so it does nothing.
+    """
+    moves = "${x%%:*}" if direction == "down" else "${x#*:}"
+    return (
+        'x={1}; case "$x" in s:*) if [ "$FZF_MATCH_COUNT" = "$FZF_TOTAL_COUNT" ]; then '
+        f'x=${{x#s:}}; printf "%s\\n" "{moves}"; fi;; esac'
+    )
+
+
+def cut(text: str, width: int) -> str:
+    """The text, cut to `width` characters with an ellipsis."""
+    return text if len(text) <= width else text[: max(width - 1, 0)].rstrip() + "…"
+
+
+CURSOR_BAR = "▌"
+CURSOR_BAR_STYLE = "38;2;245;224;220"
+CURSOR_BACKGROUND = "48;2;49;50;68"
+
+
+def session_block(
+    entries: list[dict[str, Any]], current: str, width: int, color: bool = False
+) -> list[str]:
+    """The session list for the left side of the details, in the columns of the main list.
+
+    The current pane has the cursor bar (and with color the cursor background). Each line
+    is cut to `width`, so that the list does not wrap.
+    """
+    paint = _painter(color)
+    if not entries:
+        return []
+    target_width = max(len(entry["target"]) for entry in entries)
+    agent_width = max(len(entry["agent"]) for entry in entries)
+    names = [" ".join(entry["name"].split())[:44] for entry in entries]
+    labels = [entry.get("label") or "-" for entry in entries]
+    room = max(width - (2 + target_width + 2 + agent_width + 2), 4)
+    name_width = min(max(len(name) for name in names), max(room - 2 - max(map(len, labels)), 16))
+    name_width = min(name_width, room)
+    label_room = room - name_width - 2
+    lines = []
+    for entry, name, label in zip(entries, names, labels, strict=True):
+        here = entry["pane"] == current
+        name = f"{cut(name, name_width):<{name_width}}"
+        label = cut(label, label_room) if label_room >= 4 else ""
+        if entry.get("label") and label:
+            label = paint("yellow" if entry.get("guess") else "plan", label)
+        agent_style = entry["agent"] if entry["agent"] in STYLES else "muted"
+        line = (
+            f"{paint('muted', f'{entry["target"]:<{target_width}}')}  "
+            f"{paint(agent_style, f'{entry["agent"]:<{agent_width}}')}  "
+            + (paint("name", name) if here else name)
+            + (f"  {label}" if label else "")
+        )
+        if here and color:
+            bar = f"\x1b[{CURSOR_BAR_STYLE}m{CURSOR_BAR}\x1b[0m "
+            line = bar + line
+            fill = " " * max(width - len(ANSI.sub("", line)), 0)
+            line = line.replace("\x1b[0m", f"\x1b[0;{CURSOR_BACKGROUND}m")
+            line = f"\x1b[{CURSOR_BACKGROUND}m{line}{fill}\x1b[0m"
+        else:
+            line = (f"{CURSOR_BAR} " if here else "  ") + line
+        lines.append(line if here and color else line.rstrip())
+    return lines
+
+
+def detail_preview(item: DetailItem, sessions: list[str], width: int, color: bool = False) -> str:
+    """The left side of the details: the session list, then the full text of one row."""
+    paint = _painter(color)
+    title = "Selected"
+    rule = " " + "─" * max(min(RULE_WIDTH, width) - len(title) - 1, 3) if color else ""
+    lines = [*sessions, "", paint("heading", title) + paint("rule", rule), *item.full]
+    return "\n".join(lines) + "\n"
+
+
+def preview_width() -> int:
+    """The width of the details' left side: 40% of the terminal, less the border."""
+    return max(int(shutil.get_terminal_size((100, 30)).columns * 0.4) - 3, 20)
+
+
+def render_table(entries: list[dict[str, Any]]) -> str:
+    """One line per agent pane for `sessions list`."""
+    if not entries:
+        return "No Claude Code or Codex panes found in tmux.\n"
+    rows = []
+    for entry in entries:
+        link = entry["label"] or "-"
+        if entry.get("source") and not entry.get("guess"):
+            link += f"  ({entry['source']})"
+        rows.append((entry["target"], entry["agent"], entry["name"][:40], link))
+    widths = [max(len(row[index]) for row in rows) for index in range(3)]
+    return "".join(
+        f"{row[0]:<{widths[0]}}  {row[1]:<{widths[1]}}  {row[2]:<{widths[2]}}  {row[3]}\n"
+        for row in rows
+    )
+
+
+def set_labels(
+    entries: list[dict[str, Any]], runner: Runner | None = None, prune: bool = False
+) -> int:
+    """Set `@agops_link` on each agent pane; return how many labels changed.
+
+    With `prune`, also remove the label from every pane that is not in `entries`, for
+    example a pane where the agent has exited. Pass it only with the full list of panes.
+    """
+    changed = 0
+    current = tmux("list-panes", "-a", "-F", f"#{{pane_id}}\t#{{{LABEL_OPTION}}}", runner=runner)
+    known = dict(line.split("\t", 1) for line in (current or "").splitlines() if "\t" in line)
+    for entry in entries:
+        label = entry.get("label") or ""
+        if known.get(entry["pane"], "") == label:
+            continue
+        if label:
+            tmux("set-option", "-p", "-t", entry["pane"], LABEL_OPTION, label, runner=runner)
+        else:
+            tmux("set-option", "-pu", "-t", entry["pane"], LABEL_OPTION, runner=runner)
+        changed += 1
+    if prune:
+        listed = {entry["pane"] for entry in entries}
+        for pane, label in known.items():
+            if label and pane not in listed:
+                tmux("set-option", "-pu", "-t", pane, LABEL_OPTION, runner=runner)
+                changed += 1
+    return changed
+
+
+def own_pane(runner: Runner | None = None) -> Pane | None:
+    """The agent pane this command runs in, from TMUX_PANE."""
+    pane_id = os.environ.get("TMUX_PANE")
+    if not pane_id:
+        return None
+    output = tmux("display-message", "-p", "-t", pane_id, PANE_FORMAT, runner=runner)
+    panes = parse_panes(output or "")
+    return panes[0] if panes and panes[0].agent else None
+
+
+def current_pane(runner: Runner | None = None, query: str | None = None) -> str | None:
+    """The pane id for the first cursor row of the picker.
+
+    `query` (a pane id or target) wins. Else tmux names the pane: in a popup tmux sets no
+    TMUX_PANE, and display-message with no target gives the active pane of the client,
+    which is the pane under the popup. In a pane, tmux reads TMUX_PANE itself.
+    """
+    if query:
+        pane = find_pane(query, list_panes(runner))
+        return pane.pane if pane else None
+    output = (tmux("display-message", "-p", "#{pane_id}", runner=runner) or "").strip()
+    return output if PANE_ID.match(output) else None
+
+
+def link_session(
+    hub: Hub,
+    plan: str | None,
+    task: str | None = None,
+    jira: list[str] | None = None,
+    clear: bool = False,
+    pane: Pane | None = None,
+    agent: str | None = None,
+    session: str | None = None,
+) -> dict[str, Any]:
+    """Set, change or clear the manual link of one agent session and return its record.
+
+    The session is the explicit `agent` and `session`, else the agent session of `pane`.
+    A manual link wins over claims and pages; `clear` removes it, so they apply again.
+    """
+    if session:
+        if agent not in {"claude", "codex"}:
+            raise ValueError("--session needs --agent claude or codex")
+    elif pane is not None and pane.agent and pane.session:
+        agent, session = pane.agent, pane.session
+    else:
+        raise ValueError(
+            "No agent session found: run this in a Claude Code or Codex tmux pane, "
+            "or pass --pane, or --agent and --session"
+        )
+    assert agent is not None
+    if plan:
+        infos = plan_infos(hub)
+        if plan not in infos:
+            raise ValueError(f"Unknown plan: {plan}")
+        if task and task not in infos[plan].tasks:
+            raise ValueError(f"Unknown task {task} in plan {plan}")
+    elif task:
+        raise ValueError("--task needs a plan")
+    record = read_link(agent, session)
+    if record is None and agent == "codex":
+        # The pane shows only a prefix of the Codex session id: reuse the hook's full record.
+        record = next(
+            (
+                found
+                for found in list_links()
+                if found["agent"] == "codex" and found["session"].startswith(session)
+            ),
+            None,
+        )
+    record = record or new_link(agent, session)
+    if pane is not None:
+        record["cwd"] = record.get("cwd") or pane.cwd
+        record["tmux"] = {"pane": pane.pane, "target": pane.target}
+    if clear:
+        set_link_source(record, "manual", None)
+        if jira:
+            remove_jira(record, jira)
+    if plan:
+        set_link_source(record, "manual", plan, task)
+    if jira and not clear:
+        add_jira(record, jira, "manual")
+    write_link(record)
+    return record
+
+
+# Picker
+
+# The lists open in normal mode, as in vim: j and k move, letters run actions, and / or i
+# shows the input for a search. esc goes back to normal mode, then clears the filter,
+# then closes the list. ctrl-j, ctrl-k and the arrow keys move in both modes.
+# l (or o) goes into the details of a pane: the rows on the right get the cursor, and h or
+# esc comes back. L links a plan, a task or Jira keys. D cancels the plan of the row.
+PICK_ACTIONS = {
+    "l": "details", "o": "details", "J": "jira", "n": "note", "L": "link", "r": "refresh",
+    "D": "cancel",
+}  # fmt: skip
+PICK_HELP = (
+    (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"), ("esc", "back"),
+     ("q", "quit")),
+    (("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan"), ("r", "refresh")),
+)  # fmt: skip
+CONFIRM_HELP = ((("j/k", "move"), ("enter", "choose"), ("esc/q", "keep")),)
+CANCEL_REASON = "Cancelled in the sessions popup"
+PLAN_GROUP = "Plans without a live pane"
+DETAIL_ACTIONS = {"l": "open", "o": "open", "y": "copy", "h": "back"}
+SELECTED_BACKGROUND = "#45475a"  # the marked rows in the details (tab)
+DETAILS_HELP = (
+    (("j/k", "move"), ("enter/l", "open"), ("y", "copy"), ("tab", "mark"), ("h", "back"),
+     ("/", "search"), ("q", "quit")),
+)  # fmt: skip
+CHOOSE_HELP = (
+    (("j/k", "move"), ("enter", "open"), ("tab", "mark"), ("/", "search"), ("esc", "back")),
+)  # fmt: skip
+CLEAR_CHOICE = "(clear)"
+PANE_ID = re.compile(r"^%\d+$")
+FZF_MISSING = 127
+
+
+def fzf(
+    lines: list[str], options: list[str], runner: Runner | None = None
+) -> tuple[int, list[str]]:
+    """Run fzf on the lines; return its exit code and its output lines (127: no fzf).
+
+    fzf draws on /dev/tty, so only stdout is captured.
+    """
+    try:
+        done = (runner or FZF_RUNNER)(
+            ["fzf", *options],
+            input="".join(line + "\n" for line in lines),
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return FZF_MISSING, []
+    return done.returncode, (done.stdout or "").splitlines()
+
+
+def key_help(rows: Iterable[Iterable[tuple[str, str]]]) -> str:
+    """The key hints for the fzf footer, one line per row: each key in color, then its use."""
+    key, text = STYLES["heading"], STYLES["muted"]
+    return "\n".join(
+        "  ".join(f"\x1b[{key}m{k}\x1b[0m \x1b[{text}m{v}\x1b[0m" for k, v in row) for row in rows
+    )
+
+
+def vim_options(
+    actions: dict[str, str],
+    scroll: str,
+    help_text: str,
+    quit: str | None = None,
+    skip: bool = False,
+) -> list[str]:
+    """fzf options for a list that opens in normal mode; see PICK_ACTIONS.
+
+    Each action key prints its name and accepts, so the first output line names the action
+    (empty for enter). `scroll` is "preview" or "list": what ctrl-d and ctrl-u move. q
+    aborts, or with `quit` prints that name and accepts, so that esc and q can differ.
+    With `skip`, the moves go on past the rows that open nothing (see `detail_lines`).
+    """
+    letters = ",".join(["j", "k", "g", "G", "q", "/", "i", *actions])
+    half = "preview-half-page" if scroll == "preview" else "half-page"
+    # A search starts empty: fzf ignores clear-query while the input is hidden, so the
+    # query of a cleared filter is still there.
+    search = f"show-input+clear-query+search()+unbind({letters})+change-header()"
+    normal = f"hide-input+rebind({letters})"
+    # search -> normal (keep the filter) -> clear the filter -> close. A filter is on
+    # while fewer rows match than the list has; search() with no text shows them all.
+    escape = (
+        f'if [ "$FZF_INPUT_STATE" != hidden ] && [ -n "$FZF_QUERY" ]; then '
+        f'printf "%s\\n" "{normal}+change-header:filter: $FZF_QUERY  (esc clears)"; '
+        f'elif [ "$FZF_INPUT_STATE" != hidden ]; then printf "%s\\n" "{normal}"; '
+        'elif [ "$FZF_MATCH_COUNT" != "$FZF_TOTAL_COUNT" ]; then '
+        'printf "%s\\n" "search()+change-header()"; '
+        'else printf "%s\\n" abort; fi'
+    )
+    down = f"+transform:{skip_script('down')}" if skip else ""
+    up = f"+transform:{skip_script('up')}" if skip else ""
+    moves = [
+        f"j:down{down}", f"k:up{up}", f"g:first{down}", f"G:last{up}",
+        f"ctrl-d:{half}-down{down}", f"ctrl-u:{half}-up{up}",
+    ]  # fmt: skip
+    if skip:  # the arrow keys move in a search too
+        moves += [f"down:down{down}", f"up:up{up}"]
+    binds = [
+        *moves,
+        "q:abort" if quit is None else f"q:print({quit})+accept",
+        "ctrl-e:preview-down", "ctrl-y:preview-up",
+        f"/:{search}", f"i:{search}", f"esc:transform:{escape}",
+        *(f"{key}:print({name})+accept" for key, name in actions.items()),
+    ]  # fmt: skip
+    if actions:
+        binds.append("enter:print()+accept")
+    options = [
+        "--no-input", "--with-shell", "sh -c", "--ansi", "--highlight-line",
+        "--footer", help_text,
+    ]  # fmt: skip
+    for bind in binds:  # one option each: a transform takes the rest of its option
+        options += ["--bind", bind]
+    return options
+
+
+class Picker:
+    """The `sessions pick` popup: an fzf list of the agent panes and its key actions.
+
+    Below the panes, a group lists the open plans that no pane shows.
+
+    Each pane's details are written to a preview file before fzf starts, so moving the
+    cursor only runs `cat`. Jira status comes from the cache; stale keys refresh in the
+    background, and r refreshes them now.
+    """
+
+    def __init__(
+        self,
+        hub: Hub,
+        runner: Runner | None = None,
+        fzf_runner: Runner | None = None,
+        open_runner: Runner | None = None,
+        copy_runner: Runner | None = None,
+        pane: str | None = None,
+    ) -> None:
+        self.hub = hub
+        self.pane_query = pane
+        self.runner = runner
+        self.fzf_runner = fzf_runner
+        self.open_runner = open_runner
+        self.copy_runner = copy_runner
+        self.view = SessionView(hub, runner)
+        self.panes: dict[str, Pane] = {}
+        self.entries: list[dict[str, Any]] = []  # the agent panes
+        self.plan_rows: list[dict[str, Any]] = []  # the open plans that no pane shows
+        # The list in fzf order: the panes, then None for the group line, then the plans.
+        self.rows: list[dict[str, Any] | None] = []
+        self.jira: dict[str, dict[str, Any]] = {}
+        self.preview_dir: Path | None = None
+        self._jira_settings: dict[str, Any] | None = None
+
+    @property
+    def jira_settings(self) -> dict[str, Any]:
+        if self._jira_settings is None:
+            try:
+                self._jira_settings = jira_settings()
+            except (OSError, ValueError):
+                self._jira_settings = {"site": None, "projects": []}
+        return self._jira_settings
+
+    def load(self, refresh: str = "background") -> None:
+        """Read the panes, links, hub and caches again, then write the preview files."""
+        self.view = SessionView(self.hub, self.runner)  # a cancel changes the plans
+        panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
+        records = list_links()
+        self.panes = {pane.pane: pane for pane in panes}
+        entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
+        plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
+        self.view.enrich([*entries, *plans])
+        self.entries, self.plan_rows = entries, plans
+        self.rows = [*entries, *([None, *plans] if plans else [])]
+        set_labels(self.entries, self.runner, prune=True)
+        shown = [row for row in self.rows if row]
+        keys = [item["key"] for entry in shown for item in entry.get("jira") or []]
+        self.jira = jira_cache.status(keys, refresh) if keys else {}
+        if self.preview_dir is None:
+            self.preview_dir = Path(tempfile.mkdtemp(prefix="agops-pick-"))
+        for entry in shown:
+            (self.preview_dir / f"{entry['pane']}.txt").write_text(
+                render(entry, self.jira, color=True), encoding="utf-8"
+            )
+
+    def cleanup(self) -> None:
+        if self.preview_dir is not None:
+            shutil.rmtree(self.preview_dir, ignore_errors=True)
+            self.preview_dir = None
+
+    def lines(self, color: bool = False) -> list[str]:
+        """One fzf line per row: the row id, a tab, then aligned columns.
+
+        A pane row has the pane id. A plan row has `plan-<id>`, with the plan status, `plan`,
+        the title and the plan id in the columns. The group line before the plans has the
+        id `s:down:up` (`s:down:down` with no pane above it), so that j and k skip it.
+        """
+
+        def paint(style: str, text: str) -> str:
+            return f"\x1b[{STYLES[style]}m{text}\x1b[0m" if color else text
+
+        shown = [row for row in self.rows if row]
+        columns = [
+            (
+                entry["target"],
+                entry["agent"],
+                entry["name"].replace("\t", " ")[:44],
+                entry["label"] or "-",
+            )
+            for entry in shown
+        ]
+        if not columns:
+            return []
+        widths = [max(len(column[index]) for column in columns) for index in range(3)]
+        cells = iter(columns)
+        lines = []
+        for entry in self.rows:
+            if entry is None:
+                skip = "s:down:up" if self.entries else "s:down:down"
+                lines.append(f"{skip}\t{paint('heading', PLAN_GROUP)}")
+                continue
+            target, agent, name, label = next(cells)
+            agent_style = agent if agent in STYLES else "muted"
+            if entry.get("kind") == "plan":
+                target_style, agent_style = status_style(target), "plan"
+            else:
+                target_style = "muted"
+            label_style = "yellow" if entry.get("guess") else "plan"
+            lines.append(
+                f"{entry['pane']}\t{paint(target_style, f'{target:<{widths[0]}}')}  "
+                f"{paint(agent_style, f'{agent:<{widths[1]}}')}  {name:<{widths[2]}}  "
+                + (paint(label_style, label) if entry["label"] else label)
+            )
+        return lines
+
+    def notify(self, message: str) -> None:
+        """Show a short message in the tmux status line; the popup redraws at once."""
+        tmux("display-message", message, runner=self.runner)
+
+    def open(self, target: str) -> None:
+        try:
+            done = (self.open_runner or OPEN_RUNNER)(
+                [OPENER, target], check=False, capture_output=True, text=True, timeout=10
+            )
+        except (OSError, subprocess.SubprocessError):
+            done = None
+        if done is None or done.returncode != 0:
+            self.notify(f"Could not open {target}")
+
+    def choose(self, lines: list[str], title: str, prompt: str, multi: bool = False) -> list[str]:
+        """A sub-list; return the first field of each chosen line. One line opens at once."""
+        options = [
+            "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--select-1",
+            "--prompt", prompt, "--border-label", f" {title} ",
+            *vim_options({}, "list", key_help(CHOOSE_HELP)),
+        ]  # fmt: skip
+        if multi:
+            options.append("--multi")
+        code, out = fzf(lines, options, self.fzf_runner)
+        return [line.split("\t", 1)[0] for line in out if line] if code == 0 else []
+
+    def run(self) -> int:
+        """Show the list until enter jumps to a pane or esc closes it.
+
+        The cursor starts on the pane the popup was opened from (see `current_pane`).
+        """
+        try:
+            self.load()
+            here = current_pane(self.runner, self.pane_query)
+            position = next(
+                (index + 1 for index, row in enumerate(self.rows) if row and row["pane"] == here),
+                1,
+            )
+            while True:
+                if not self.rows:
+                    self.notify("No Claude Code or Codex panes and no open plans")
+                    return 0
+                options = [
+                    "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse",
+                    "--no-sort", "--cycle", "--prompt", "/", "--border=none",
+                    "--ellipsis", "\u2026",
+                    "--preview",
+                    f"cat {shlex.quote(str(self.preview_dir))}/{{1}}.txt 2>/dev/null",
+                    "--preview-window", "right,60%,wrap,border-left",
+                    *vim_options(PICK_ACTIONS, "preview", key_help(PICK_HELP), skip=True),
+                    "--bind", f"load:pos({position})",
+                ]  # fmt: skip
+                code, out = fzf(self.lines(color=True), options, self.fzf_runner)
+                if code == FZF_MISSING:
+                    raise ValueError("fzf is not installed")
+                if code != 0 or len(out) < 2:
+                    return 0  # esc, ctrl-c or no match
+                key, pane_id = out[0], out[1].split("\t", 1)[0]
+                entry = next((row for row in self.rows if row and row["pane"] == pane_id), None)
+                if entry is None:
+                    continue  # the group line, in a filtered list
+                position = self.rows.index(entry) + 1
+                plan_row = entry.get("kind") == "plan"
+                if key == "" and plan_row:
+                    self.open_note(entry)  # no pane to jump to
+                elif key == "":
+                    self.jump(entry)
+                    return 0
+                if key == "details":
+                    if self.details(entry) != "back":
+                        return 0  # q closed the popup, or the pane row jumped
+                elif key == "jira":
+                    self.open_jira(entry)
+                elif key == "note":
+                    self.open_note(entry)
+                elif key == "link" and plan_row:
+                    self.notify("A link needs a pane: select a pane row")
+                elif key == "link":
+                    if self.relink(entry):
+                        self.load()
+                elif key == "cancel":
+                    if self.cancel(entry):
+                        self.load()
+                        position = self.stop(position)
+                elif key == "refresh":
+                    self.notify("Refreshing Jira...")
+                    self.load("now")
+        finally:
+            self.cleanup()
+
+    def dry_run(self) -> dict[str, Any]:
+        """Build the list and the previews without fzf, and time it."""
+        start = time.perf_counter()
+        try:
+            self.load()
+            lines = self.lines()
+            previews = len(list(self.preview_dir.iterdir())) if self.preview_dir else 0
+        finally:
+            self.cleanup()
+        return {
+            "lines": [line.split("\t", 1)[1] for line in lines],
+            "panes": len(self.entries),
+            "plans": len(self.plan_rows),
+            "previews": previews,
+            "ms": round((time.perf_counter() - start) * 1000),
+        }
+
+    def jump(self, entry: dict[str, Any]) -> None:
+        pane = entry["pane"]
+        tmux("switch-client", "-t", pane, runner=self.runner)
+        tmux("select-window", "-t", pane, runner=self.runner)
+        tmux("select-pane", "-t", pane, runner=self.runner)
+
+    def stop(self, position: int) -> int:
+        """The row number nearest to `position` that is a pane or a plan, from 1."""
+        position = max(min(position, len(self.rows)), 1)
+        if self.rows and self.rows[position - 1] is None:  # the group line
+            position += 1 if position < len(self.rows) else -1
+        return position
+
+    def cancel(self, entry: dict[str, Any]) -> bool:
+        """Ask, then cancel the plan of the row; return True when the plan was cancelled.
+
+        The confirm list opens on keep. Live claims of the plan end in the same hub event.
+        """
+        plan = entry.get("plan")
+        if not plan:
+            self.notify("No plan for this pane; nothing to cancel")
+            return False
+        if os.environ.get("AGOPS_AGENT_SESSION"):
+            self.notify("Plan cancellation is unavailable inside an agent session")
+            return False
+        info = self.view.plans.get(plan)
+        plan_state = load_state(self.hub.root).plans.get(plan) or PlanState(plan)
+        claims = sorted(
+            (task_id, task.owner or "-")
+            for task_id, task in plan_state.tasks.items()
+            if task.actively_claimed()
+        )
+        title = f": {info.title}" if info and info.title else ""
+        header = [f"Cancel plan {plan}{title}?"]
+        if entry.get("guess"):
+            header.append(
+                f"This pane does not link the plan: it is a guess from the {entry['source']}."
+            )
+        header.append(
+            "It leaves the active plans, the brief and this list. Its history and note stay."
+        )
+        if claims:
+            header.append(
+                "Live claims end: " + ", ".join(f"{task} ({owner})" for task, owner in claims)
+            )
+        lines = ["keep\tkeep the plan", f"cancel\tcancel plan {plan}"]
+        options = [
+            "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--no-sort",
+            "--header", "\n".join(header), "--border-label", " cancel plan ", "--prompt", "/",
+            *vim_options({}, "list", key_help(CONFIRM_HELP)),
+            "--bind", "load:pos(1)",
+        ]  # fmt: skip
+        code, out = fzf(lines, options, self.fzf_runner)
+        if code != 0 or not out or out[0].split("\t", 1)[0] != "cancel":
+            return False
+        try:
+            self.hub.cancel_plan(plan, CANCEL_REASON, release_claims=True)
+        except ValueError as exc:
+            self.notify(str(exc))
+            return False
+        self.notify(f"Cancelled plan {plan}")
+        return True
+
+    def details(self, entry: dict[str, Any]) -> str:
+        """The rows of one pane with a cursor; return back, quit or jump.
+
+        The left side shows the session list and the full text of the row under the cursor.
+        After an open or a copy, the rows show again on the same row.
+        """
+        assert self.preview_dir is not None
+        rows = detail_rows(entry, self.jira, color=True, site=self.jira_settings["site"])
+        items = [item for _, item in rows if item is not None]
+        # fzf positions (from 1, without the header lines) of the rows that open something
+        positions = [index + 1 for index, (_, item) in enumerate(rows) if item is not None]
+        folder = self.preview_dir / "details"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        width = preview_width()
+        shown = [row for row in self.rows if row]
+        sessions = session_block(shown, entry["pane"], width, color=True)
+        (folder / "sessions.txt").write_text("\n".join(sessions) + "\n", encoding="utf-8")
+        for index, item in enumerate(items):
+            (folder / f"{index}.txt").write_text(
+                detail_preview(item, sessions, width, color=True), encoding="utf-8"
+            )
+        # The lines are the preview's lines. The name and meta lines (and a blank line) are
+        # header lines, so that a search header does not replace them. No pointer or marker
+        # column, so the text starts where it does in the preview; the cursor row and the
+        # marked rows show by their background.
+        lines = [f"-\t{line}" for line in (*pane_heading(entry, color=True), "")]
+        lines += detail_lines(rows)
+        quoted = shlex.quote(str(folder))
+        preview = f"cat {quoted}/{{1}}.txt 2>/dev/null || cat {quoted}/sessions.txt"
+        position = positions[0]
+        while True:
+            options = [
+                "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse",
+                "--no-sort", "--cycle", "--multi", "--header-lines", "3",
+                "--prompt", "/", "--border=none", "--pointer", "", "--marker", "",
+                "--color", f"selected-bg:{SELECTED_BACKGROUND}", "--ellipsis", "…",
+                "--preview", preview,
+                "--preview-window", "left,40%,wrap,border-right",
+                *vim_options(
+                    DETAIL_ACTIONS, "list", key_help(DETAILS_HELP), quit="quit", skip=True
+                ),
+                "--bind", f"load:pos({position})",
+            ]  # fmt: skip
+            code, out = fzf(lines, options, self.fzf_runner)
+            action = out[0] if out else ""
+            if code not in {0, 1} or action == "back":
+                return "back"  # h, esc or ctrl-c
+            if action == "quit":
+                return "quit"
+            chosen = [
+                int(field)
+                for field in (line.split("\t", 1)[0] for line in out[1:])
+                if field.isdigit() and int(field) < len(items)
+            ]
+            if not chosen:
+                continue  # enter on an empty search
+            position = positions[chosen[0]]
+            picked = [items[index] for index in chosen]
+            if action == "copy":
+                self.copy(picked)
+                continue
+            targets = {(row.kind, row.target): row for row in picked if row.kind != "pane"}
+            for item in targets.values():  # plan, task and todo rows share one note
+                self.open_item(entry, item)
+            if any(row.kind == "pane" for row in picked):
+                self.jump(entry)
+                return "jump"
+
+    def open_item(self, entry: dict[str, Any], item: DetailItem) -> None:
+        if item.kind == "note":
+            self.open_note(entry)
+        elif item.kind == "jira":
+            site = self.jira_settings["site"]
+            url = jira_cache.browse_url(item.target, site) if site else None
+            if url:
+                self.open(url)
+            else:
+                self.notify("Set jira.site in the agops profile to open Jira issues")
+        elif item.kind in {"path", "url"} and item.target:
+            self.open(item.target)
+        else:
+            self.notify("Nothing to open for this row")
+
+    def copy(self, items: list[DetailItem]) -> None:
+        """Copy the rows' text to the clipboard (pbcopy) and to a tmux buffer."""
+        text = "\n".join(item.copy for item in items if item.copy)
+        if not text:
+            self.notify("Nothing to copy for this row")
+            return
+        copied = False
+        if self.copy_runner is not None or shutil.which(COPIER):
+            try:
+                done = (self.copy_runner or COPY_RUNNER)(
+                    [COPIER], input=text, text=True, check=False, capture_output=True, timeout=5
+                )
+                copied = done.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                copied = False
+        # -w also sends it to the terminal clipboard where tmux can (set-clipboard).
+        buffered = tmux("set-buffer", "-w", "--", text, runner=self.runner) is not None
+        if not (copied or buffered):
+            self.notify("Could not copy")
+        elif len(items) == 1:
+            shown = text if len(text) <= 60 else text[:59] + "\u2026"
+            self.notify(f"Copied {shown}")
+        else:
+            self.notify(f"Copied {len(items)} rows")
+
+    def open_jira(self, entry: dict[str, Any]) -> None:
+        keys = [item["key"] for item in entry.get("jira") or [] if item.get("key")]
+        if not keys:
+            plan_row = entry.get("kind") == "plan"
+            self.notify(
+                "No Jira keys for this plan"
+                if plan_row
+                else "No Jira keys for this pane; add one with L"
+            )
+            return
+        site = self.jira_settings["site"]
+        if not site:
+            self.notify("Set jira.site in the agops profile to open Jira issues")
+            return
+        lines = []
+        for key in keys:
+            cached = self.jira.get(key) or {}
+            detail = "  ".join(
+                part for part in (cached.get("status"), cached.get("summary")) if part
+            )
+            lines.append(f"{key}\t{key:<14}{detail}")
+        for key in self.choose(lines, "jira", "jira> ", True):
+            url = jira_cache.browse_url(key, site)
+            if url:
+                self.open(url)
+
+    def open_note(self, entry: dict[str, Any]) -> None:
+        from .notes import NotesBridge
+
+        plan = entry.get("plan")
+        if not plan:
+            self.notify("No plan for this pane; link one with L")
+            return
+        url = NotesBridge(self.hub).plan_note_url(plan)
+        if url is None:
+            self.notify(f"No vault note for {plan}; run agops notes sync")
+            return
+        self.open(url)
+
+    def relink(self, entry: dict[str, Any]) -> bool:
+        """Pick a plan or plan/task, clear the manual link, or type Jira keys to add them."""
+        pane = self.panes.get(entry["pane"])
+        if pane is None:
+            return False
+        lines = [f"{CLEAR_CHOICE}\t(clear the manual link; claims and pages apply again)"]
+        for info in sorted(self.view.plans.values(), key=lambda info: (info.status, info.id)):
+            if info.status not in OPEN_STATUSES:
+                continue
+            lines.append(f"{info.id}\t{info.id}  [{info.status}] {info.title}")
+            lines += [
+                f"{info.id}/{task}\t  {info.id}/{task}  {title}"
+                for task, title in info.tasks.items()
+            ]
+        options = [
+            "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--print-query",
+            "--header", "enter link · type Jira keys and press enter to add them · esc back",
+            "--prompt", "link> ", "--border-label", " link ",
+        ]  # fmt: skip
+        code, out = fzf(lines, options, self.fzf_runner)
+        if code not in {0, 1}:
+            return False
+        query = out[0].strip() if out else ""
+        choice = out[1].split("\t", 1)[0] if len(out) > 1 else ""
+        words = [word.upper() for word in query.replace(",", " ").split()]
+        projects = set(self.jira_settings["projects"])
+        keys = [
+            word
+            for word in words
+            if jira_cache.KEY.match(word) and (not projects or word.rsplit("-", 1)[0] in projects)
+        ]
+        try:
+            if keys and len(keys) == len(words):
+                link_session(self.hub, None, jira=keys, pane=pane)
+            elif choice == CLEAR_CHOICE:
+                link_session(self.hub, None, clear=True, pane=pane)
+            elif choice:
+                plan, _, task = choice.partition("/")
+                link_session(self.hub, plan, task or None, pane=pane)
+            else:
+                return False
+        except ValueError as exc:
+            self.notify(str(exc))
+            return False
+        return True

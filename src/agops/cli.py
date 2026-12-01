@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from . import jira as jira_cache
 from . import views
 from .adapters import install_adapters
 from .config import load_profiles, resolve_repo, save_profiles
@@ -17,6 +18,18 @@ from .health import INFORMATIONAL, doctor
 from .hub import Hub, read_frontmatter, task_definition
 from .notes import NotesBridge
 from .policy import UNKNOWN_TIER, PolicyError, policy_path
+from .session_view import (
+    Picker,
+    SessionView,
+    color_wanted,
+    find_pane,
+    link_session,
+    list_panes,
+    own_pane,
+    render,
+    render_table,
+    set_labels,
+)
 from .sessions import record_session, resolve_model
 from .setup import install_skills, setup
 from .state import load_plan, load_state
@@ -83,6 +96,38 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
     session_parser.add_argument("--value", action="store_true")
     session_parser.add_argument("--model", help="Declare this model id for the session")
     session_parser.add_argument("--session", help="Session id to declare (default: AGOPS_SESSION)")
+    sessions = commands.add_parser(
+        "sessions", help="Live Claude Code and Codex tmux panes with their plan, docs and Jira"
+    )
+    sessions_commands = sessions.add_subparsers(dest="sessions_command", required=True)
+    sessions_commands.add_parser("list", help="One line per agent pane; --json adds docs")
+    sessions_show = sessions_commands.add_parser("show", help="Details of one agent pane")
+    sessions_show.add_argument(
+        "target", nargs="?", help="Pane id (%%21), target (0:5) or session id (default: this pane)"
+    )
+    sessions_link = sessions_commands.add_parser(
+        "link", help="Link this agent session to a plan, task or Jira key (wins over claims)"
+    )
+    sessions_link.add_argument("plan", nargs="?")
+    sessions_link.add_argument("--task")
+    sessions_link.add_argument("--jira", nargs="+", default=[], metavar="KEY")
+    sessions_link.add_argument(
+        "--clear", action="store_true", help="Remove the manual link (and the given Jira keys)"
+    )
+    sessions_link.add_argument("--pane", help="Pane id or target (default: TMUX_PANE)")
+    sessions_link.add_argument("--agent", choices=["claude", "codex"])
+    sessions_link.add_argument("--session", help="Agent session id, with --agent")
+    sessions_commands.add_parser("labels", help="Set the @agops_link label on every agent pane")
+    sessions_pick = sessions_commands.add_parser(
+        "pick", help="fzf list of agent panes with previews; for a tmux popup"
+    )
+    sessions_pick.add_argument(
+        "--dry-run", action="store_true", help="Build the list and previews without fzf; time it"
+    )
+    sessions_pick.add_argument(
+        "--pane",
+        help="Pane id or target to put the cursor on (default: the pane under the popup)",
+    )
     brief = commands.add_parser("brief")
     brief.add_argument("--cwd", default=".")
     brief.add_argument("--model", help="Model id of this session, e.g. claude-sonnet-5")
@@ -183,6 +228,11 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
     cancel.add_argument("plan_id")
     cancel.add_argument("--reason", required=True)
     cancel.add_argument("--superseded-by", help="the plan that replaces this one")
+    cancel.add_argument(
+        "--release-claims",
+        action="store_true",
+        help="End live task claims in the same event (default: live claims block the cancel)",
+    )
     cancel.add_argument("--yes", action="store_true")
     plan_commands.add_parser("list")
     show = plan_commands.add_parser("show")
@@ -259,6 +309,60 @@ def main() -> None:
         raise SystemExit(1) from exc
 
 
+def sessions_command(hub: Hub, args: argparse.Namespace) -> Any:
+    view = SessionView(hub)
+    if args.sessions_command == "link":
+        pane = None
+        if args.pane:
+            pane = find_pane(args.pane, list_panes())
+            if pane is None:
+                raise ValueError(f"No tmux agent pane {args.pane}")
+        elif not args.session:
+            pane = own_pane()
+        record = link_session(
+            hub, args.plan, args.task, args.jira, args.clear, pane, args.agent, args.session
+        )
+        entry = view.entry(pane, record) if pane is not None else None
+        if entry is not None:
+            set_labels([entry])
+        if args.json:
+            return record
+        label = entry["label"] if entry else (record.get("plan") or "")
+        where = f" ({pane.pane})" if pane is not None else ""
+        source = f" ({record['source']})" if record.get("source") else ""
+        return f"{record['agent']} {record['session'][:8]}{where}: {label or 'no plan'}{source}"
+    if args.sessions_command == "labels":
+        changed = set_labels(view.entries(), prune=True)
+        return {"changed": changed} if args.json else None
+    if args.sessions_command == "pick":
+        picker = Picker(hub, pane=args.pane)
+        if not args.dry_run:
+            picker.run()
+            return None
+        result = picker.dry_run()
+        if args.json:
+            return result
+        lines = "".join(line + "\n" for line in result["lines"])
+        plans = f"{result['plans']} plan{'' if result['plans'] == 1 else 's'} without a pane"
+        return f"{lines}{result['panes']} panes, {plans}, {result['previews']} previews, " + (
+            f"{result['ms']} ms"
+        )
+    entries = view.entries()
+    if args.sessions_command == "list":
+        return view.enrich(entries) if args.json else render_table(entries)
+    query = args.target or os.environ.get("TMUX_PANE")
+    if not query:
+        raise ValueError("Name a pane (%21), a target (0:5) or a session id")
+    entry = view.find(query, entries)
+    if entry is None:
+        raise ValueError(f"No agent pane or session matches {query}")
+    view.enrich([entry])
+    if args.json:
+        return entry
+    keys = [item["key"] for item in entry.get("jira") or []]
+    return render(entry, jira_cache.status(keys) if keys else None, color=color_wanted())
+
+
 def dispatch(args: argparse.Namespace) -> Any:
     if args.command == "setup":
         summary = setup(
@@ -291,6 +395,8 @@ def dispatch(args: argparse.Namespace) -> Any:
             return declare_session(hub, args)
         session = str(uuid.uuid4())
         return session if args.value else {"actor": args.actor or "agent", "session": session}
+    if args.command == "sessions":
+        return sessions_command(hub, args)
     if args.command == "doctor":
         return doctor(hub)
     if args.command == "scan":
@@ -390,7 +496,9 @@ def dispatch(args: argparse.Namespace) -> Any:
             if os.environ.get("AGOPS_AGENT_SESSION"):
                 raise ValueError("Plan cancellation is unavailable inside an agent session")
             require_human_confirmation(args.plan_id, args.yes, "cancel")
-            return hub.cancel_plan(args.plan_id, args.reason, args.superseded_by)
+            return hub.cancel_plan(
+                args.plan_id, args.reason, args.superseded_by, args.release_claims
+            )
         if args.plan_command == "list":
             return hub.list_plans()
         return show_plan(hub, args)

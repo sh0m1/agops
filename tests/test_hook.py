@@ -105,3 +105,256 @@ process.stdout.write(JSON.stringify({ before, after, compact, stop, checkedHead,
     assert result["stop"]["decision"] == "block"
     assert result["cleared"]["dirty"] is False
     assert result["cleared"]["attempts"] == 0
+
+
+CAPTURE_HARNESS = """
+const { captureLink } = await import(%(hook)s);
+const options = {};
+const store = new Map();
+const calls = [];
+const files = %(files)s;
+const dependencies = {
+  agent: 'claude',
+  readLink: (agent, session) => structuredClone(store.get(`${agent}-${session}`) ?? null),
+  writeLink: (record) => store.set(`${record.agent}-${record.session}`, structuredClone(record)),
+  tmux: (args) => {
+    calls.push(args);
+    if (args[0] === 'show-options') return options[args.at(-1)] ?? '';
+    if (args[0] === 'set-option' && args[1] === '-p') options[args[4]] = args[5];
+    if (args[0] === 'set-option' && args[1] === '-pu') delete options[args[4]];
+    return '';
+  },
+  readText: (file) => {
+    if (!(file in files)) throw new Error('missing');
+    return files[file];
+  },
+  planIds: () => ['shared-plan', 'shared-plan-extra', 'other-plan'],
+  jiraProjects: () => ['PLATFORM', 'OPS'],
+  env: { TMUX: '/tmp/tmux-1/default,1,0', TMUX_PANE: '%%9' },
+};
+const changed = [];
+for (const input of %(events)s) {
+  changed.push(captureLink(input, input.hook_event_name, '/work', dependencies) !== null);
+}
+const records = Object.fromEntries(store);
+process.stdout.write(JSON.stringify({ records, calls, options, changed }));
+"""
+
+
+def run_capture(events: list[dict], tmp_path: Path, files: dict | None = None) -> dict:
+    """Feed hook events to captureLink with an in-memory link store and a fake tmux."""
+    program = CAPTURE_HARNESS % {
+        "hook": json.dumps(HOOK.as_uri()),
+        "files": json.dumps(files or {}),
+        "events": json.dumps(events),
+    }
+    output = subprocess.run(
+        [shutil.which("node") or "node", "--input-type=module", "-e", program],
+        check=True,
+        capture_output=True,
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+    ).stdout
+    return json.loads(output)
+
+
+def event(name: str, session: str = "s1", **fields) -> dict:
+    return {"session_id": session, "hook_event_name": name, **fields}
+
+
+def tool(name: str, tool_input: dict, response: object = "", session: str = "s1") -> dict:
+    return event(
+        "PostToolUse", session, tool_name=name, tool_input=tool_input, tool_response=response
+    )
+
+
+def test_capture_expands_the_home_folder_in_page_add_paths(tmp_path: Path) -> None:
+    page = "<html><head><title>Home page</title></head></html>"
+    home = str(tmp_path)
+    result = run_capture(
+        [
+            tool("Bash", {"command": "agops page add ~/notes/a.html --plan other-plan"}, "ok"),
+            tool("Bash", {"command": 'agops page add "$HOME/notes/b.html" --plan other-plan'}),
+            tool("Bash", {"command": "agops page add '~/notes/c.html' --plan other-plan"}, "ok"),
+        ],
+        tmp_path,
+        files={f"{home}/notes/a.html": page, f"{home}/notes/b.html": page},
+    )
+
+    paths = [entry["path"] for entry in result["records"]["claude-s1"]["pages"]]
+    assert f"{home}/notes/a.html" in paths
+    assert f"{home}/notes/b.html" in paths
+    # A single-quoted `~` stays literal, as in the shell.
+    assert "/work/~/notes/c.html" in paths
+    assert all("/work/~/notes/a" not in path for path in paths)
+
+
+def test_capture_records_claims_pages_artifacts_and_jira_keys(tmp_path: Path) -> None:
+    page = "<html><head><title>Design  page</title></head></html>"
+    result = run_capture(
+        [
+            event("SessionStart", source="startup"),
+            event("UserPromptSubmit", prompt="Check PLATFORM-563, TASK-14 and OPS-7 please"),
+            tool(
+                "mcp__agops__hub_claim_task",
+                {"plan_id": "shared-plan", "task_id": "first", "cwd": "/work"},
+                [{"type": "text", "text": '{"ok": true}'}],
+            ),
+            tool(
+                "Bash",
+                {"command": "agops page add docs/other.html --plan other-plan --task t2"},
+                {"stdout": "Added", "stderr": ""},
+            ),
+            tool(
+                "Artifact",
+                {"file_path": "/work/docs/other.html"},
+                "Published https://claude.ai/code/artifact/abc-123 (private)",
+            ),
+            tool(
+                "Bash",
+                {"command": "acli jira workitem view OPS-9 --json && echo OPS-11 | head -1"},
+                {"stdout": "{}"},
+            ),
+            tool("Read", {"file_path": "/work/x.html"}),
+        ],
+        tmp_path,
+        files={"/work/docs/other.html": page},
+    )
+
+    record = result["records"]["claude-s1"]
+    assert result["changed"] == [True, True, True, True, True, True, False]
+    assert (record["plan"], record["task"], record["source"]) == ("shared-plan", "first", "claim")
+    assert record["sources"]["page"]["plan"] == "other-plan"
+    assert record["sources"]["page"]["task"] == "t2"
+    assert record["pages"][0]["path"] == "/work/docs/other.html"
+    assert record["pages"][0]["title"] == "Design page"
+    assert record["artifacts"][0]["url"] == "https://claude.ai/code/artifact/abc-123"
+    assert record["artifacts"][0]["title"] == "Design page"
+    assert [entry["key"] for entry in record["jira"]] == ["OPS-9", "PLATFORM-563", "OPS-7"]
+    assert {entry["source"] for entry in record["jira"]} == {"acli", "prompt"}
+    assert record["tmux"] == {"socket": "/tmp/tmux-1/default", "pane": "%9"}
+    assert "please" not in json.dumps(record)
+    assert result["options"]["@agops_link"] == "shared-plan/first · OPS-9"
+    assert result["options"]["@agops_link_session"] == "claude:s1"
+
+
+def test_capture_skips_failed_commands_and_tool_errors(tmp_path: Path) -> None:
+    result = run_capture(
+        [
+            event("SessionStart", source="startup"),
+            tool(
+                "Bash",
+                {"command": "agops task claim shared-plan first --cwd ."},
+                {"stdout": "", "stderr": "agops: Unknown plan: shared-plan"},
+            ),
+            tool(
+                "mcp__agops__hub_complete_task",
+                {"plan_id": "shared-plan", "task_id": "first"},
+                [{"type": "text", "text": '{"ok": false, "error": "not claimed"}'}],
+            ),
+            tool(
+                "Bash",
+                {
+                    "command": "cd ~/agops && AGOPS_ACTOR=x uv run agops --json"
+                    " task checkpoint other-plan t2 --summary s"
+                },
+                {"stdout": '{"ok": true}', "stderr": ""},
+            ),
+            tool(
+                "Bash",
+                {"command": "cat > t.py <<'EOF'\nagops task claim shared-plan first\nEOF"},
+                {"stdout": "", "stderr": ""},
+            ),
+            tool("Bash", {"command": "agops task claim ghost-plan t1"}, {"stdout": "ok"}),
+            tool("Bash", {"command": "agops page add a.html --plan ghost-plan"}, {"stdout": "ok"}),
+        ],
+        tmp_path,
+    )
+
+    record = result["records"]["claude-s1"]
+    assert result["changed"] == [True, False, False, True, False, False, False]
+    assert (record["plan"], record["task"], record["source"]) == ("other-plan", "t2", "claim")
+
+
+def test_capture_html_edits_take_the_plan_from_meta_or_file_name(tmp_path: Path) -> None:
+    named = "/work/pages/shared-plan-extra-design.html"
+    tagged = "/work/pages/notes.html"
+    result = run_capture(
+        [
+            tool("Write", {"file_path": named, "content": "<title>Extra</title>"}),
+            tool("Edit", {"file_path": tagged}, session="s2"),
+            tool("Edit", {"file_path": "/work/pages/gone.html"}, session="s3"),
+            tool("Write", {"file_path": "/work/pages/unrelated.html"}, session="s4"),
+        ],
+        tmp_path,
+        files={
+            named: "<title>Extra</title>",
+            tagged: '<meta name="agops-plan" content="other-plan"><title>Notes</title>',
+            "/work/pages/unrelated.html": "<p>no title</p>",
+        },
+    )
+
+    records = result["records"]
+    assert records["claude-s1"]["plan"] == "shared-plan-extra"
+    assert records["claude-s1"]["source"] == "page"
+    assert records["claude-s2"]["plan"] == "other-plan"
+    assert "claude-s3" not in records
+    assert records["claude-s4"]["plan"] is None
+    assert records["claude-s4"]["pages"][0]["title"] == "unrelated.html"
+
+
+def test_clear_in_the_same_pane_carries_the_link_over(tmp_path: Path) -> None:
+    result = run_capture(
+        [
+            event("SessionStart", "old", source="startup"),
+            tool(
+                "mcp__agops__hub_claim_task",
+                {"plan_id": "shared-plan", "task_id": "first"},
+                "{}",
+                session="old",
+            ),
+            event("UserPromptSubmit", "old", prompt="PLATFORM-1"),
+            event("SessionEnd", "old", reason="clear"),
+            event("SessionStart", "new", source="clear"),
+            event("SessionEnd", "new", reason="logout"),
+        ],
+        tmp_path,
+    )
+
+    old, new = result["records"]["claude-old"], result["records"]["claude-new"]
+    assert old["ended_at"] and new["ended_at"]
+    assert (new["plan"], new["task"]) == ("shared-plan", "first")
+    assert [entry["key"] for entry in new["jira"]] == ["PLATFORM-1"]
+    label_sets = [call for call in result["calls"] if call[:2] == ["set-option", "-p"]]
+    carried = ["set-option", "-p", "-t", "%9", "@agops_link", "shared-plan/first · PLATFORM-1"]
+    assert carried in label_sets
+    assert result["options"].get("@agops_link") is None
+    assert result["options"]["@agops_link_session"] == "claude:new"
+
+
+def test_hook_writes_a_private_link_file_and_survives_bad_input(tmp_path: Path) -> None:
+    (tmp_path / ".local/share/agops/repo/memory/plans/shared-plan").mkdir(parents=True)
+    node = shutil.which("node") or "node"
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "AGOPS_HOOK_STATE_DIR": str(tmp_path / "hook-state"),
+    }
+    payload = tool(
+        "Bash",
+        {"command": "agops task claim shared-plan first --cwd ."},
+        {"stdout": "claimed", "stderr": ""},
+    )
+    payload.update(cwd=str(tmp_path), transcript_path=str(tmp_path / ".codex/sessions/x.jsonl"))
+    for text in (json.dumps(payload), "not json"):
+        done = subprocess.run(
+            [node, str(HOOK)], input=text, capture_output=True, text=True, env=env, check=False
+        )
+        assert done.returncode == 0
+
+    link = tmp_path / ".local/state/agops/links/codex-s1.json"
+    assert link.stat().st_mode & 0o777 == 0o600
+    assert link.parent.stat().st_mode & 0o777 == 0o700
+    record = json.loads(link.read_text())
+    assert (record["agent"], record["plan"], record["task"]) == ("codex", "shared-plan", "first")
+    assert not list(link.parent.glob(".*.tmp"))

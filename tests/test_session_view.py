@@ -1,0 +1,1043 @@
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import project as make_project
+
+from agops import cli
+from agops import jira as jira_cache
+from agops.config import config_path
+from agops.hub import Hub
+from agops.notes import NotesBridge
+from agops.session_view import (
+    PANE_FORMAT,
+    PICK_ACTIONS,
+    Pane,
+    Picker,
+    PlanInfo,
+    SessionView,
+    color_wanted,
+    current_pane,
+    detail_lines,
+    detail_preview,
+    detail_rows,
+    find_pane,
+    guess_from_project,
+    guess_from_title,
+    label_for,
+    link_session,
+    match_record,
+    parse_panes,
+    plan_entry,
+    plan_jira,
+    render,
+    render_table,
+    session_block,
+    set_labels,
+    skip_script,
+    todo_text,
+    vim_options,
+)
+from agops.sessions import (
+    LINK_LIST_LIMIT,
+    add_jira,
+    link_path,
+    links_dir,
+    list_links,
+    new_link,
+    prune_links,
+    read_link,
+    remove_jira,
+    set_link_source,
+    write_link,
+)
+from agops.state import load_state
+
+CLAUDE = "3900b659-3a26-40f2-9975-d4d7b4eacfb4"
+CODEX = "019abcde-1234-7890-abcd-0123456789ab"
+
+
+def _line(*fields: str) -> str:
+    return "\t".join(fields)
+
+
+PANES = "\n".join(
+    [
+        _line("%0", "0:1.1", "zsh", "2.1.332", "/w/a", "✳ Shared plan cooperation", CLAUDE, "", ""),
+        _line(
+            "%3",
+            "0:2.1",
+            "codex",
+            "codex",
+            "/w/b",
+            f"codex | fixing things | {CODEX[:29]}...",
+            "",
+            "",
+            f"{CODEX[:29]}...",
+        ),
+        _line("%4", "0:3.1", "zsh", "zsh", "/w/c", "host.local", "", "", ""),
+    ]
+)
+
+
+class FakeTmux:
+    """Answers `tmux list-panes`, `display-message` and `set-option`, recording the calls.
+
+    `current` is the pane that `display-message -p` with no target names: the pane under
+    the popup.
+    """
+
+    def __init__(
+        self, panes: str = PANES, labels: dict[str, str] | None = None, current: str = ""
+    ) -> None:
+        self.panes = panes
+        self.labels = dict(labels or {})
+        self.current = current
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess:
+        self.calls.append(argv)
+        args = argv[1:]
+        out = ""
+        if args[:2] == ["list-panes", "-a"]:
+            if args[3] == PANE_FORMAT:
+                out = self.panes + "\n"
+            else:
+                out = "".join(
+                    f"{line.split(chr(9))[0]}\t{self.labels.get(line.split(chr(9))[0], '')}\n"
+                    for line in self.panes.splitlines()
+                )
+        elif args[:3] == ["display-message", "-p", "#{pane_id}"]:
+            out = self.current + "\n" if self.current else ""
+        elif args[0] == "display-message" and args[1] == "-p":
+            pane = args[3]
+            out = "".join(line + "\n" for line in self.panes.splitlines() if line.startswith(pane))
+        elif args[0] == "set-option":
+            if args[1] == "-pu":
+                self.labels.pop(args[3], None)
+            else:
+                self.labels[args[3]] = args[5]
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+
+def _plans() -> dict[str, PlanInfo]:
+    def info(plan_id: str, title: str, status: str, projects: set[str]) -> PlanInfo:
+        from agops.session_view import tokens
+
+        return PlanInfo(
+            plan_id,
+            title,
+            status,
+            frozenset(projects),
+            {"t1": "Task one"},
+            frozenset(tokens(plan_id) | tokens(title)),
+        )
+
+    return {
+        "billing-production-service": info(
+            "billing-production-service",
+            "Billing production service for multiple customers",
+            "draft",
+            {"acme-billing"},
+        ),
+        "payments-billing-comms": info(
+            "payments-billing-comms",
+            "Payments <-> Billing communication hardening",
+            "active",
+            {"acme-billing", "acme-infra"},
+        ),
+        "billing-old-thing": info(
+            "billing-old-thing", "Billing production preparation", "cancelled", {"acme-infra"}
+        ),
+        "network-isolation": info(
+            "network-isolation", "Network isolation", "active", {"acme-network"}
+        ),
+    }
+
+
+@pytest.fixture(autouse=True)
+def no_live_tmux(monkeypatch: pytest.MonkeyPatch) -> FakeTmux:
+    """No test may read or label the user's real tmux panes, or change the clipboard."""
+    fake = FakeTmux()
+    monkeypatch.setattr("agops.session_view.TMUX_RUNNER", fake)
+    monkeypatch.setattr("agops.session_view.COPY_RUNNER", Recorder("real pbcopy must not run", 99))
+    monkeypatch.delenv("TMUX_PANE", raising=False)
+    return fake
+
+
+@pytest.fixture
+def state_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("AGOPS_STATE_DIR", str(tmp_path / "state"))
+    return tmp_path / "state"
+
+
+@pytest.fixture
+def hub(local_hub: Path, plan_file: Path) -> Hub:
+    hub = Hub(local_hub, profile="default")
+    hub.draft_plan(plan_file, "codex", "one")
+    return hub
+
+
+# Panes
+
+
+def test_parse_panes_detects_claude_and_codex_and_ignores_shells() -> None:
+    panes = parse_panes(PANES + "\nbroken line\n")
+    assert [pane.agent for pane in panes] == ["claude", "codex", None]
+    claude, codex, _ = panes
+    assert claude.session == CLAUDE and claude.name == "Shared plan cooperation"
+    assert codex.codex_prefix == CODEX[:29] and codex.name == "fixing things"
+    assert find_pane("0:2", panes) is codex and find_pane("%4", panes) is None
+
+
+def test_codex_prefix_falls_back_to_the_title_marker() -> None:
+    pane = Pane("%9", "1:1.1", "w", "codex", "/", f"codex | x | {CODEX[:29]}...")
+    assert pane.codex_prefix == CODEX[:29]
+    assert Pane("%9", "1:1.1", "w", "codex", "/", "codex").codex_prefix is None
+
+
+# Link store
+
+
+def test_link_round_trip_is_atomic_and_private(state_dir: Path) -> None:
+    record = set_link_source(new_link("claude", CLAUDE), "claim", "plan-a", "t1")
+    path = write_link(record)
+    assert path == link_path("claude", CLAUDE) and path.parent == links_dir()
+    assert read_link("claude", CLAUDE)["plan"] == "plan-a"
+    assert [p.name for p in path.parent.iterdir()] == [path.name]  # no temp file left
+    assert path.stat().st_mode & 0o077 == 0
+    path.write_text("{not json")
+    assert read_link("claude", CLAUDE) is None and list_links() == []
+    with pytest.raises(ValueError):
+        write_link({"agent": "other", "session": "x"})
+
+
+def test_manual_wins_over_claim_and_clear_restores_the_claim(state_dir: Path) -> None:
+    record = new_link("claude", CLAUDE)
+    set_link_source(record, "page", "plan-page")
+    assert (record["plan"], record["source"]) == ("plan-page", "page")
+    set_link_source(record, "claim", "plan-claim", "t2")
+    assert (record["plan"], record["task"], record["source"]) == ("plan-claim", "t2", "claim")
+    set_link_source(record, "manual", "plan-manual")
+    set_link_source(record, "claim", "plan-later", "t3")  # a later claim does not override
+    assert (record["plan"], record["task"], record["source"]) == ("plan-manual", None, "manual")
+    set_link_source(record, "manual", None)
+    assert (record["plan"], record["source"]) == ("plan-later", "claim")
+    with pytest.raises(ValueError):
+        set_link_source(record, "title", "x")
+
+
+def test_jira_keys_are_deduplicated_newest_first_and_capped() -> None:
+    record = new_link("codex", CODEX)
+    add_jira(record, ["PLATFORM-1", "PLATFORM-2", "PLATFORM-1"], "prompt")
+    add_jira(record, ["PLATFORM-2"], "manual")
+    assert [(e["key"], e["source"]) for e in record["jira"]] == [
+        ("PLATFORM-2", "manual"),
+        ("PLATFORM-1", "prompt"),
+    ]
+    add_jira(record, [f"OPS-{n}" for n in range(30)], "acli")
+    assert len(record["jira"]) == LINK_LIST_LIMIT
+    remove_jira(record, ["OPS-0"])
+    assert "OPS-0" not in {e["key"] for e in record["jira"]}
+    remove_jira(record)
+    assert record["jira"] == []
+
+
+def test_prune_removes_only_old_ended_records(state_dir: Path) -> None:
+    now = datetime.now(UTC)
+    old = new_link("claude", "old")
+    old["ended_at"] = (now - timedelta(days=20)).isoformat().replace("+00:00", "Z")
+    recent = new_link("claude", "recent")
+    recent["ended_at"] = (now - timedelta(days=2)).isoformat().replace("+00:00", "Z")
+    for record in (old, recent, new_link("codex", "live")):
+        write_link(record)
+    assert prune_links(now=now) == 1
+    assert sorted(r["session"] for r in list_links()) == ["live", "recent"]
+
+
+# Join and guesses
+
+
+def test_match_record_joins_claude_by_id_and_merges_codex_records() -> None:
+    claude, codex, shell = parse_panes(PANES)
+    full = set_link_source(new_link("codex", CODEX), "claim", "plan-a", "t1")
+    full["updated_at"] = "2026-11-27T10:00:00Z"
+    partial = set_link_source(new_link("codex", CODEX[:29]), "manual", "plan-b")
+    partial["updated_at"] = "2026-11-27T11:00:00Z"
+    add_jira(partial, ["PLATFORM-5"], "manual")
+    records = [new_link("claude", CLAUDE), full, partial]
+    assert match_record(claude, records)["session"] == CLAUDE
+    merged = match_record(codex, records)
+    assert merged["session"] == CODEX
+    assert (merged["plan"], merged["source"]) == ("plan-b", "manual")
+    assert set(merged["sources"]) == {"claim", "manual"}
+    assert [e["key"] for e in merged["jira"]] == ["PLATFORM-5"]
+    assert match_record(shell, records) is None
+    assert match_record(claude, [full]) is None
+
+
+def test_title_guess_needs_two_shared_words_no_tie_and_an_open_plan() -> None:
+    plans = _plans()
+    assert guess_from_title("Billing production preparation", plans) == (
+        "billing-production-service"
+    )
+    assert guess_from_title("billing-dependency-diagram-plan", plans) is None  # one word
+    assert guess_from_title("network isolation", plans) == "network-isolation"
+    assert guess_from_title("", plans) is None
+
+
+def test_project_guess_prefers_the_only_active_plan() -> None:
+    plans = _plans()
+    assert guess_from_project("acme-network", plans) == "network-isolation"
+    assert guess_from_project("acme-infra", plans) == "payments-billing-comms"  # cancelled skipped
+    assert guess_from_project("acme-billing", plans) == "payments-billing-comms"  # only active
+    assert guess_from_project("unknown", plans) is None and guess_from_project(None, plans) is None
+
+
+def test_label_marks_guesses_and_adds_the_first_jira_key() -> None:
+    assert label_for({"plan": None}) == ""
+    assert label_for({"plan": "p", "task": "t", "jira": [{"key": "OPS-1"}]}) == "p/t · OPS-1"
+    assert label_for({"plan": "p", "guess": True, "jira": []}) == "p?"
+
+
+def test_entries_join_records_and_guess_without_storing(
+    hub: Hub, state_dir: Path, tmp_path: Path
+) -> None:
+    repo = make_project(tmp_path / "widgets")  # its origin is the plan's acme-widgets project
+    record = set_link_source(new_link("codex", CODEX), "claim", "shared-plan", "first")
+    record["pages"] = [{"path": "/w/p.html", "title": "Page", "at": "2026-11-27T10:00:00Z"}]
+    write_link(record)
+    view = SessionView(hub, runner=FakeTmux(PANES.replace("/w/a", str(repo))))
+    claude, codex = view.entries()
+    assert claude["project"] == "acme-widgets"
+    assert (claude["plan"], claude["source"], claude["guess"]) == ("shared-plan", "cwd", True)
+    assert claude["label"] == "shared-plan?" and claude["linked"] is False
+    assert (codex["plan"], codex["task"], codex["source"]) == ("shared-plan", "first", "claim")
+    assert codex["task_title"] == "First task" and codex["plan_status"] == "draft"
+    assert [r["session"] for r in list_links()] == [CODEX]  # the guess was not stored
+    view.enrich([codex])
+    # A draft plan has no task state yet.
+    assert codex["task_status"] is None and codex["docs"] == [] and codex["todos"] == []
+    add_jira(codex, ["PLATFORM-1"], "prompt")
+    text = render(codex, {"PLATFORM-1": {"hint": "acli login needed"}})
+    assert "task     first\n" in text and "Pages (this session)" in text
+    assert "PLATFORM-1    acli login needed" in text
+    assert "guess" in render(claude)
+    assert view.find("0:1", [claude, codex]) is claude
+    assert view.find(CODEX[:8], [claude, codex]) is codex
+    assert "shared-plan?" in render_table([claude, codex])
+
+
+def test_set_labels_changes_only_what_differs() -> None:
+    tmux = FakeTmux(labels={"%0": "same", "%3": "stale"})
+    entries = [
+        {"pane": "%0", "label": "same"},
+        {"pane": "%3", "label": ""},
+        {"pane": "%4", "label": "new"},
+    ]
+    assert set_labels(entries, runner=tmux) == 2
+    assert tmux.labels == {"%0": "same", "%4": "new"}
+
+
+# Manual link
+
+
+def test_link_session_validates_and_reuses_the_full_codex_record(hub: Hub, state_dir: Path) -> None:
+    _, codex, _ = parse_panes(PANES)
+    with pytest.raises(ValueError, match="Unknown plan"):
+        link_session(hub, "missing", pane=codex)
+    with pytest.raises(ValueError, match="Unknown task"):
+        link_session(hub, "shared-plan", "nope", pane=codex)
+    with pytest.raises(ValueError, match="needs a plan"):
+        link_session(hub, None, "first", pane=codex)
+    with pytest.raises(ValueError, match="No agent session"):
+        link_session(hub, "shared-plan")
+    write_link(set_link_source(new_link("codex", CODEX), "claim", "shared-plan", "first"))
+    record = link_session(hub, "shared-plan", "second", ["PLATFORM-9"], pane=codex)
+    assert record["session"] == CODEX and record["source"] == "manual"
+    assert record["tmux"] == {"pane": "%3", "target": "0:2.1"}
+    cleared = link_session(hub, None, jira=["PLATFORM-9"], clear=True, pane=codex)
+    assert (cleared["task"], cleared["source"], cleared["jira"]) == ("first", "claim", [])
+    assert [r["session"] for r in list_links()] == [CODEX]
+
+
+def test_cli_link_and_show_by_pane(hub: Hub, state_dir: Path, no_live_tmux: FakeTmux) -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        ["--repo", str(hub.root), "sessions", "link", "shared-plan", "--pane", "%0"]
+    )
+    out = cli.dispatch(args)
+    assert out == f"claude {CLAUDE[:8]} (%0): shared-plan (manual)"
+    args = parser.parse_args(["--repo", str(hub.root), "--json", "sessions", "show", "%0"])
+    entry = cli.dispatch(args)
+    assert (entry["plan"], entry["source"]) == ("shared-plan", "manual")
+    json.dumps(entry)  # JSON-safe after enrich
+    assert no_live_tmux.labels == {"%0": "shared-plan"}
+
+
+def test_plan_docs_is_read_only(
+    hub: Hub, fake_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = tmp_path / "reference"
+    docs.mkdir()
+    (docs / "shared-plan-design.html").write_text(
+        '<meta charset="utf-8"><title>Design</title>', encoding="utf-8"
+    )
+    (docs / "other.md").write_text("# Other\n", encoding="utf-8")
+    vault = tmp_path / "vault"
+    bridge = NotesBridge(hub)
+    bridge.connect(vault)
+    (vault / "notes.yaml").write_text(f"docs:\n  reference: {docs}\n", encoding="utf-8")
+    before = sorted(p.relative_to(vault) for p in vault.rglob("*"))
+    found = bridge.plan_docs(["shared-plan", "missing", "shared-plan"])
+    assert list(found) == ["shared-plan", "missing"]
+    assert [(d["kind"], d["title"]) for d in found["shared-plan"]] == [("page", "Design")]
+    assert found["shared-plan"][0]["path"] == str(docs / "shared-plan-design.html")
+    assert found["missing"] == []
+    assert sorted(p.relative_to(vault) for p in vault.rglob("*")) == before
+
+
+# Picker
+
+ITEM = {
+    "key": "PLATFORM-7",
+    "fields": {
+        "summary": "Rotate the build cache keys",
+        "status": {"name": "Open", "statusCategory": {"key": "new"}},
+        "assignee": None,
+    },
+}
+
+
+def plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+class FakeFzf:
+    """Answers each fzf call in turn and keeps the argv, the input and the preview files."""
+
+    def __init__(self, *answers: tuple[int, str]) -> None:
+        self.answers = list(answers)
+        self.calls: list[tuple[list[str], str]] = []
+        self.previews: list[dict[str, str]] = []
+
+    def __call__(self, argv: list[str], input: str = "", **_: Any) -> subprocess.CompletedProcess:
+        self.calls.append((argv, input))
+        if "--preview" in argv:
+            folder = Path(argv[argv.index("--preview") + 1].split()[1].rsplit("/", 1)[0])
+            self.previews.append(
+                {f.stem: f.read_text() for f in sorted(folder.iterdir()) if f.is_file()}
+            )
+        code, out = self.answers.pop(0)
+        return subprocess.CompletedProcess(argv, code, out, "")
+
+
+class Recorder:
+    def __init__(self, stdout: str = "", code: int = 0) -> None:
+        self.stdout, self.code = stdout, code
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess:
+        self.calls.append(argv)
+        return subprocess.CompletedProcess(argv, self.code, self.stdout, "")
+
+
+@pytest.fixture
+def pick_env(
+    hub: Hub, state_dir: Path, fake_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[list[str]]:
+    """A vault with the plan note, a Jira profile and cache; no real acli or refresh process."""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    spawned: list[list[str]] = []
+    monkeypatch.setattr(jira_cache, "spawn_refresh", lambda keys: spawned.append(keys) or True)
+    monkeypatch.setattr(jira_cache, "ACLI_RUNNER", Recorder("real acli must not run", 99))
+    vault = tmp_path / "Vault"
+    (vault / ".obsidian").mkdir(parents=True)
+    NotesBridge(hub).connect(vault / "agops")
+    note = vault / "agops" / "plans" / "active" / "shared-plan.md"
+    if not note.exists():
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text("# Shared plan\n", encoding="utf-8")
+    config = config_path(fake_home)
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["profiles"]["default"]["jira"] = {
+        "site": "example.atlassian.net",
+        "projects": ["PLATFORM", "OPS"],
+    }
+    config.write_text(json.dumps(data), encoding="utf-8")
+    return spawned
+
+
+def _codex_record() -> dict[str, Any]:
+    record = set_link_source(new_link("codex", CODEX), "claim", "shared-plan", "first")
+    record["pages"] = [{"path": "/w/p.html", "title": "Design", "at": "2026-11-27T10:00:00Z"}]
+    record["artifacts"] = [{"url": "https://claude.ai/code/artifact/abc", "title": "Design"}]
+    return add_jira(record, ["PLATFORM-7"], "prompt")
+
+
+def test_dry_run_writes_one_preview_per_pane_and_prunes_stale_labels(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    write_link(_codex_record())
+    tmux = FakeTmux(labels={"%4": "archive-demo", "%3": "stale"})
+    result = Picker(hub, runner=tmux).dry_run()
+    assert result["previews"] == 2 and len(result["lines"]) == 2
+    assert result["lines"][1].startswith("0:2.1  codex ")
+    assert result["lines"][1].endswith("shared-plan/first · PLATFORM-7")
+    assert tmux.labels == {"%3": "shared-plan/first · PLATFORM-7"}  # %4 is not an agent pane
+    assert pick_env == [["PLATFORM-7"]]  # a missing cache entry refreshes in the background
+
+
+def test_enter_jumps_to_the_pane_and_removes_the_previews(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    write_link(_codex_record())
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, "\n%3\t0:2.1  codex\n"))
+    assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
+    argv, lines = fzf.calls[0]
+    binds = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--bind"]
+    assert "--no-input" in argv and "--expect" not in argv
+    assert {"enter:print()+accept", "J:print(jira)+accept", "D:print(cancel)+accept"} <= set(binds)
+    assert f"j:down+transform:{skip_script('down')}" in binds  # past the group line
+    assert "load:pos(1)" in binds  # no pane under the popup
+    assert not any(bind.startswith(("ctrl-j:", "ctrl-k:", "ctrl-n:", "ctrl-p:")) for bind in binds)
+    assert plain(lines).splitlines()[0].startswith("%0\t0:1.1  claude")
+    preview = fzf.previews[0]["%3"]
+    assert "\x1b[" in preview  # the preview is in color
+    assert "plan     shared-plan" in plain(preview)
+    assert "PLATFORM-7    refreshing" in plain(preview)
+    jumps = [call[1:] for call in tmux.calls if call[1] in {"switch-client", "select-window"}]
+    assert jumps == [["switch-client", "-t", "%3"], ["select-window", "-t", "%3"]]
+    assert ["tmux", "select-pane", "-t", "%3"] in tmux.calls
+    preview = argv[argv.index("--preview") + 1]
+    assert not Path(preview.split()[1].rsplit("/", 1)[0]).exists()
+
+
+def test_cli_show_text_includes_the_cached_jira_status(hub: Hub, pick_env: list[list[str]]) -> None:
+    write_link(_codex_record())
+    jira_cache.write_cached(
+        {"key": "PLATFORM-7", "summary": "Rotate cache", "status": "Open",
+         "fetched_at": datetime.now(UTC).isoformat()}
+    )  # fmt: skip
+    args = cli.build_parser().parse_args(["--repo", str(hub.root), "sessions", "show", "%3"])
+    out = cli.dispatch(args)
+    assert "PLATFORM-7    Open  Rotate cache" in out
+    assert pick_env == []  # a fresh entry starts no refresh
+
+
+def _binds(argv: list[str]) -> list[str]:
+    return [argv[i + 1] for i, arg in enumerate(argv) if arg == "--bind"]
+
+
+def test_l_goes_into_the_details_and_rows_open_their_targets(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    write_link(_codex_record())
+    jira_cache.write_cached(
+        {"key": "PLATFORM-7", "summary": "Rotate cache", "status": "Open",
+         "fetched_at": datetime.now(UTC).isoformat()}
+    )  # fmt: skip
+    opener = Recorder()
+    fzf = FakeFzf(
+        (0, "details\n%3\tx\n"),  # l on the codex pane
+        (0, "open\n4\tx\n"),  # l on the page row
+        (0, "\n3\tx\n5\tx\n"),  # enter with the Jira and Artifact rows marked
+        (0, "open\n0\tx\n1\tx\n"),  # the plan and task rows share one note
+        (0, "back\n2\tx\n"),  # h
+        (0, "jira\n%3\tx\n"),
+        (0, "PLATFORM-7\tx\n"),
+        (0, "note\n%3\tx\n"),
+        (130, ""),
+    )
+    assert Picker(hub, runner=FakeTmux(), fzf_runner=fzf, open_runner=opener).run() == 0
+    note = "obsidian://open?vault=Vault&file=agops%2Fplans%2Factive%2Fshared-plan"
+    browse = "https://example.atlassian.net/browse/PLATFORM-7"
+    assert [call[1] for call in opener.calls] == [
+        "/w/p.html", browse, "https://claude.ai/code/artifact/abc", note, browse, note,
+    ]  # fmt: skip
+    argv, lines = fzf.calls[1]
+    assert {"--multi", "left,40%,wrap,border-right"} <= set(argv)
+    assert argv[argv.index("--header-lines") + 1] == "3"
+    assert argv[argv.index("--pointer") + 1] == "" and argv[argv.index("--marker") + 1] == ""
+    binds = _binds(argv)
+    assert {"h:print(back)+accept", "y:print(copy)+accept", "q:print(quit)+accept"} <= set(binds)
+    assert f"j:down+transform:{skip_script('down')}" in binds
+    assert f"k:up+transform:{skip_script('up')}" in binds
+    assert "q:abort" not in binds and "load:pos(1)" in binds
+    # The details show the lines of the preview, colors included; the name has its own
+    # foreground, so the fzf header color does not change it.
+    rows = lines.splitlines()
+    assert [row.split("\t", 1)[1] for row in rows] == fzf.previews[0]["%3"].splitlines()
+    assert rows[0] == "-\t\x1b[1;38;2;205;214;244mfixing things\x1b[0m"
+    # plan, its title, task, its title, source, cwd
+    assert [row.split("\t", 1)[0] for row in rows[3:9]] == [
+        "0", "s:down:up", "1", "s:down+down:up", "s:down:up+up", "2",
+    ]  # fmt: skip
+    assert [row.split("\t", 1)[0] for row in rows if row[0].isdigit()] == list("012345")
+    assert "PLATFORM-7    Open  Rotate cache" in plain(lines)
+    selected = plain(fzf.previews[1]["4"])
+    assert "▌ 0:2.1  codex" in selected and "  0:1.1  claude" in selected
+    assert "Selected" in selected and "path     /w/p.html" in selected
+    assert "url      https://example.atlassian.net/browse/PLATFORM-7" in plain(fzf.previews[1]["3"])
+    assert plain(fzf.previews[1]["sessions"]) in selected  # for a row that opens nothing
+    assert "load:pos(12)" in _binds(fzf.calls[2][0])  # the cursor stays on the opened row
+    assert "load:pos(9)" in _binds(fzf.calls[3][0])
+    assert "load:pos(1)" in _binds(fzf.calls[4][0])
+    assert "load:pos(2)" in _binds(fzf.calls[5][0])  # h is back on the codex pane
+    assert pick_env == []  # the cached entry is fresh
+
+
+def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    write_link(_codex_record())
+    copied: list[str] = []
+
+    def copier(argv: list[str], input: str = "", **_: Any) -> subprocess.CompletedProcess:
+        copied.append(input)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "details\n%3\tx\n"),
+        (0, "copy\n4\tx\n"),
+        (0, "copy\n3\tx\n5\tx\n"),
+        (0, "copy\n2\tx\n"),  # the cwd row copies the folder
+        (0, "open\ns:down:up\tx\n"),  # a row that opens nothing, in a filtered list
+        (0, "quit\n5\tx\n"),
+    )
+    assert Picker(hub, runner=tmux, fzf_runner=fzf, copy_runner=copier).run() == 0
+    assert len(fzf.calls) == 6  # q closed the popup, not only the details
+    assert copied == ["/w/p.html", "PLATFORM-7\nhttps://claude.ai/code/artifact/abc", "/w/b"]
+    assert ["tmux", "set-buffer", "-w", "--", "/w/p.html"] in tmux.calls
+    assert ["tmux", "display-message", "Copied /w/p.html"] in tmux.calls
+    assert ["tmux", "display-message", "Copied 2 rows"] in tmux.calls
+    assert "load:pos(6)" in _binds(fzf.calls[4][0]) and "load:pos(6)" in _binds(fzf.calls[5][0])
+    assert not any(call[1] == "switch-client" for call in tmux.calls)
+
+    fzf = FakeFzf((0, "details\n%3\tx\n"), (130, ""), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    assert len(fzf.calls) == 3 and "load:pos(2)" in _binds(fzf.calls[2][0])
+
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, "details\n%3\tx\n"), (0, "\n2\tx\n"))
+    assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
+    assert ["tmux", "switch-client", "-t", "%3"] in tmux.calls
+
+
+@pytest.mark.parametrize(
+    ("field", "matches", "down", "up"),
+    [
+        ("s:down+down:up", 8, "down+down", "up"),  # a blank line before a heading
+        ("s:down:up+up", 8, "down", "up+up"),  # a heading
+        ("s:down:down", 8, "down", "down"),  # the first row, with nothing above it
+        ("s:down+down:up", 3, "", ""),  # a filter is on: the moves do not apply
+        ("2", 8, "", ""),  # a row that opens something
+    ],
+)
+def test_j_and_k_move_on_past_rows_that_open_nothing(
+    field: str, matches: int, down: str, up: str
+) -> None:
+    env = {"PATH": "/usr/bin:/bin", "FZF_MATCH_COUNT": str(matches), "FZF_TOTAL_COUNT": "8"}
+    for direction, expected in (("down", down), ("up", up)):
+        # fzf puts the field in single quotes in place of {1}
+        script = skip_script(direction).replace("{1}", f"'{field}'")
+        done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+        assert done.stdout == (expected + "\n" if expected else "")
+
+
+def test_detail_rows_are_the_preview_lines_and_keep_the_full_text() -> None:
+    entry = {
+        "pane": "%3", "target": "0:2.1", "agent": "codex", "name": "Fixing things",
+        "cwd": "/w/b", "project": None, "plan": "shared-plan", "plan_status": "active",
+        "plan_title": "Shared plan", "task": "first", "task_title": "First", "source": "claim",
+        "label": "shared-plan", "jira": [{"key": "PLATFORM-7", "source": "plan"}],
+        "docs": [
+            {"kind": "page", "title": "Old", "path": "/w/old.html", "modified": "2026-11-01"},
+            {"kind": "diagram", "title": "New", "path": None, "modified": "2026-11-29"},
+        ],
+        "todos": [
+            {"text": "Ship [[shared-plan]] " + "word " * 40, "date": "2026-11-30", "line": 7}
+        ],
+    }  # fmt: skip
+    rows = detail_rows(entry)
+    assert render(entry).splitlines()[3:] == [line for line, _ in rows]
+    items = [item for _, item in rows if item]
+    assert [(item.kind, item.target, item.copy) for item in items[:-1]] == [
+        ("note", "shared-plan", "shared-plan"), ("note", "shared-plan", "shared-plan/first"),
+        ("pane", "%3", "/w/b"), ("jira", "PLATFORM-7", "PLATFORM-7"), ("none", "", ""),
+        ("path", "/w/old.html", "/w/old.html"),
+    ]  # fmt: skip
+    todo_line, todo = rows[-1]
+    assert todo_line.endswith("…") and todo.copy.startswith("Ship word")
+    assert todo.copy in todo.full and len(todo.copy) > 110
+    unlinked = {**entry, "plan": None, "docs": [], "todos": [], "label": None}
+    # (none; link one with L), cwd, a blank line, the Jira heading, the key
+    assert [line.split("\t", 1)[0] for line in detail_lines(detail_rows(unlinked))] == [
+        "s:down:down", "0", "s:down+down:up", "s:down:up+up", "1",
+    ]  # fmt: skip
+    other = {**entry, "pane": "%0", "target": "0:1.1", "agent": "claude", "name": "x" * 80}
+    sessions = session_block([entry, other], "%3", 30)
+    assert sessions[0].startswith("▌ 0:2.1") and sessions[1].startswith("  0:1.1")
+    assert all(len(line) <= 30 for line in sessions) and sessions[1].endswith("…")
+    wide = session_block([entry, other], "%3", 60)
+    assert wide[0].endswith("shared-plan") and all(len(line) <= 60 for line in wide)
+    preview = detail_preview(todo, sessions, 30)
+    assert preview.index("Selected") > preview.index("0:1.1") and "line     7" in preview
+
+
+def test_shift_l_links_a_task_adds_typed_jira_keys_and_clears(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "link\n%0\tx\n"),
+        (0, "\nshared-plan/second\tx\n"),
+        (0, "link\n%0\tx\n"),
+        (1, "platform-12, OPS-3\n"),
+        (0, "link\n%0\tx\n"),
+        (1, "TASK-14\n"),  # not a configured project: nothing changes
+        (130, ""),
+    )
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    record = read_link("claude", CLAUDE)
+    assert record is not None
+    assert (record["plan"], record["task"], record["source"]) == ("shared-plan", "second", "manual")
+    assert [item["key"] for item in record["jira"]] == ["PLATFORM-12", "OPS-3"]
+    assert tmux.labels["%0"] == "shared-plan/second · PLATFORM-12"
+    choices = fzf.calls[1][1].splitlines()
+    assert choices[0].startswith("(clear)\t")
+    assert "shared-plan/second\t  shared-plan/second  " in fzf.calls[1][1]
+    assert "--print-query" in fzf.calls[1][0]
+
+    fzf = FakeFzf((0, "link\n%0\tx\n"), (0, "\n(clear)\tx\n"), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    cleared = read_link("claude", CLAUDE)
+    assert cleared is not None and cleared["plan"] is None
+    preview = plain(fzf.previews[1]["%0"])
+    assert "plan     shared-plan" not in preview or "guess" in preview
+
+
+def test_r_refreshes_jira_now_and_redraws_the_previews(
+    hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_link(_codex_record())
+    acli = Recorder(json.dumps(ITEM))
+    monkeypatch.setattr(jira_cache, "ACLI_RUNNER", acli)
+    fzf = FakeFzf((0, "refresh\n%3\tx\n"), (130, ""))
+    tmux = FakeTmux()
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    assert ["tmux", "display-message", "Refreshing Jira..."] in tmux.calls
+    assert [call[4] for call in acli.calls] == ["PLATFORM-7"]
+    assert "refreshing" in plain(fzf.previews[0]["%3"])
+    assert "PLATFORM-7    Open  Rotate the build cache keys" in plain(fzf.previews[1]["%3"])
+
+
+def test_picker_reports_a_missing_fzf_and_cleans_up(hub: Hub, pick_env: list[list[str]]) -> None:
+    def missing(*_: Any, **__: Any) -> subprocess.CompletedProcess:
+        raise FileNotFoundError("fzf")
+
+    picker = Picker(hub, runner=FakeTmux(), fzf_runner=missing)
+    with pytest.raises(ValueError, match="fzf is not installed"):
+        picker.run()
+    assert picker.preview_dir is None
+
+
+def test_plan_and_todo_jira_keys_follow_the_session_keys(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    session = [{"key": "OPS-3", "source": "prompt"}]
+    merged = plan_jira(session, ["PLATFORM-5", "OPS-3"], ["PLATFORM-5", "OPS-9"])
+    assert merged == [
+        {"key": "OPS-3", "source": "prompt"},
+        {"key": "PLATFORM-5", "source": "plan"},
+        {"key": "OPS-9", "source": "todo"},
+    ]
+    write_link(_codex_record())
+    view = SessionView(hub, runner=FakeTmux())
+    view.plans["shared-plan"].title = "Shared plan for PLATFORM-5, not TASK-14"
+    _, codex = view.enrich(view.entries())
+    assert [(item["key"], item["source"]) for item in codex["jira"]] == [
+        ("PLATFORM-7", "prompt"),
+        ("PLATFORM-5", "plan"),
+    ]
+    assert codex["label"] == "shared-plan/first · PLATFORM-7"
+    assert "PLATFORM-5    " in render(codex) and "(plan)" in render(codex)
+    assert read_link("codex", CODEX)["jira"] == [  # type: ignore[index]
+        item for item in codex["jira"] if item["source"] == "prompt"
+    ]
+
+
+def test_set_labels_prune_removes_labels_from_panes_that_left(no_live_tmux: FakeTmux) -> None:
+    tmux = FakeTmux(labels={"%0": "a", "%4": "left"})
+    assert set_labels([{"pane": "%0", "label": "a"}], runner=tmux) == 0
+    assert set_labels([{"pane": "%0", "label": "a"}], runner=tmux, prune=True) == 1
+    assert tmux.labels == {"%0": "a"}
+
+
+def test_cli_pick_dry_run(hub: Hub, pick_env: list[list[str]]) -> None:
+    args = cli.build_parser().parse_args(["--repo", str(hub.root), "sessions", "pick", "--dry-run"])
+    out = cli.dispatch(args)
+    assert out.startswith("0:1.1  claude")
+    # No pane shows the draft plan, so it is in the group below the panes.
+    assert "\nPlans without a live pane\ndraft  plan    Shared plan " in out
+    assert "2 panes, 1 plan without a pane, 3 previews, " in out
+
+
+def _full_entry() -> dict[str, Any]:
+    return {
+        "name": "Review the cache", "agent": "claude", "target": "0:1.1", "pane": "%0",
+        "session": CLAUDE, "cwd": "/w/a", "project": "acme-widgets",
+        "plan": "shared-plan", "plan_status": "active", "plan_title": "Shared plan",
+        "task": "first", "task_status": "claimed", "task_owner": "bot",
+        "task_title": "First task", "source": "claim", "guess": False,
+        "jira": [{"key": "PLATFORM-7", "source": "prompt"}, {"key": "OPS-3", "source": "plan"}],
+        "pages": [{"path": "/w/p.html", "title": "Design", "at": "2026-11-27T10:00:00Z"}],
+        "artifacts": [{"url": "https://claude.ai/code/artifact/abc", "title": "Design"}],
+        "docs": [{"modified": "2026-11-28", "kind": "page", "title": "Overview"}],
+        "todos": [{"date": "2026-11-29", "text": "Ship it"}],
+    }  # fmt: skip
+
+
+def test_color_render_keeps_the_plain_text_and_adds_rules_after_headings() -> None:
+    entry = _full_entry()
+    jira = {"PLATFORM-7": {"status": "In Progress", "summary": "Rotate cache"},
+            "OPS-3": {"hint": "acli login needed"}}  # fmt: skip
+    text = render(entry, jira)
+    colored = render(entry, jira, color=True)
+    assert "\x1b[" not in text and "\x1b[" in colored
+    assert "task     first  [claimed by bot]" in text
+    assert "PLATFORM-7    In Progress  Rotate cache" in text
+    assert "OPS-3         acli login needed  (plan)" in text
+    for line, painted in zip(text.splitlines(), plain(colored).splitlines(), strict=True):
+        assert painted == line or (painted.startswith(line + " \u2500") and line)
+    assert "\x1b[38;2;243;139;168macli login needed" in colored  # a hint is red
+    assert "\x1b[38;2;249;226;175mIn Progress" in colored
+
+
+def test_color_wanted_needs_a_terminal_and_no_no_color(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Tty:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    assert color_wanted(Tty()) and not color_wanted(object())
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert not color_wanted(Tty())
+
+
+@pytest.mark.parametrize(
+    ("state", "query", "matches", "expected"),
+    [
+        ("enabled", "air", 2, "hide-input+rebind({keys})+change-header:filter: air  (esc clears)"),
+        ("enabled", "", 5, "hide-input+rebind({keys})"),
+        ("hidden", "air", 2, "search()+change-header()"),
+        # fzf keeps the query of a cleared filter, so the match count decides
+        ("hidden", "air", 5, "abort"),
+        ("hidden", "", 5, "abort"),
+    ],
+)
+def test_esc_goes_from_search_to_normal_mode_then_clears_then_closes(
+    state: str, query: str, matches: int, expected: str
+) -> None:
+    options = vim_options(PICK_ACTIONS, "preview", "help")
+    binds = [options[i + 1] for i, arg in enumerate(options) if arg == "--bind"]
+    script = next(bind for bind in binds if bind.startswith("esc:transform:")).split(":", 2)[2]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "FZF_INPUT_STATE": state,
+        "FZF_QUERY": query,
+        "FZF_MATCH_COUNT": str(matches),
+        "FZF_TOTAL_COUNT": "5",
+    }
+    done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+    assert done.stdout == expected.format(keys="j,k,g,G,q,/,i,l,o,J,n,L,r,D") + "\n"
+
+
+def test_todo_text_drops_link_syntax_and_the_plan_link() -> None:
+    text = "Ship [[shared-plan]] ([[2026-11-30 notes|11-30 Ship]]) [Report](../r.html)  now"
+    assert todo_text(text, "shared-plan") == "Ship (11-30 Ship) Report now"
+    assert todo_text("x" * 200).endswith("\u2026") and len(todo_text("x" * 200)) == 110
+
+
+# Preselect, plans without a pane, cancel
+
+
+def _second_plan(hub: Hub, plan_file: Path, plan_id: str, title: str) -> None:
+    """Draft and approve a second plan with the tasks of the fixture plan."""
+    text = plan_file.read_text(encoding="utf-8")
+    text = text.replace("id: shared-plan", f"id: {plan_id}").replace("Shared plan", title)
+    path = plan_file.with_name(f"{plan_id}.yaml")
+    path.write_text(text, encoding="utf-8")
+    hub.draft_plan(path, "codex", "one")
+    hub.approve_plan(plan_id)
+
+
+def test_the_list_opens_on_the_pane_under_the_popup_or_the_given_pane(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    write_link(_codex_record())
+    tmux = FakeTmux(current="%3")
+    assert current_pane(tmux) == "%3"
+    assert current_pane(tmux, "0:1") == "%0" and current_pane(tmux, "0:3") is None
+    assert current_pane(FakeTmux(current="%4"), None) == "%4"  # a shell pane
+    assert current_pane(FakeTmux()) is None
+    cases = [(FakeTmux(current="%3"), None, 2), (FakeTmux(current="%3"), "%0", 1)]
+    cases.append((FakeTmux(current="%4"), None, 1))  # not in the list: the first row
+    for tmux, pane, row in cases:
+        fzf = FakeFzf((130, ""))
+        Picker(hub, runner=tmux, fzf_runner=fzf, pane=pane).run()
+        assert f"load:pos({row})" in _binds(fzf.calls[0][0])
+    args = cli.build_parser().parse_args(["sessions", "pick", "--pane", "%3"])
+    assert args.pane == "%3"
+
+
+def test_plans_without_a_pane_follow_a_group_line_that_j_and_k_skip(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]]
+) -> None:
+    _second_plan(hub, plan_file, "second-plan", "Second plan")
+    opener = Recorder()
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "\nplan-shared-plan\tx\n"),  # enter on a plan row opens the note
+        (0, "link\nplan-second-plan\tx\n"),  # L needs a pane
+        (0, "open\ns:down:up\tx\n"),  # the group line, in a filtered list
+        (130, ""),
+    )
+    assert Picker(hub, runner=tmux, fzf_runner=fzf, open_runner=opener).run() == 0
+    argv, lines = fzf.calls[0]
+    rows = plain(lines).splitlines()
+    assert [row.split("\t", 1)[0] for row in rows] == [
+        "%0", "%3", "s:down:up", "plan-second-plan", "plan-shared-plan",
+    ]  # active plans first, then drafts  # fmt: skip
+    assert rows[2].endswith("\tPlans without a live pane")
+    assert rows[3].split("\t", 1)[1].startswith("active  plan    Second plan")
+    assert rows[3].endswith("  second-plan") and rows[4].endswith("  shared-plan")
+    assert f"k:up+transform:{skip_script('up')}" in _binds(argv)
+    assert argv[argv.index("--preview") + 1].endswith(".txt 2>/dev/null")
+    preview = plain(fzf.previews[0]["plan-second-plan"]).splitlines()
+    assert preview[:2] == ["Second plan", "plan · active · 0/2 tasks done"]
+    assert any(line.startswith("Tasks ─") for line in preview)
+    assert "  ready     first  First task" in preview
+    assert not any(line.startswith("cwd") for line in preview)
+    assert "  draft     second  Second task" in plain(fzf.previews[0]["plan-shared-plan"])
+    assert [call[1] for call in opener.calls] == [
+        "obsidian://open?vault=Vault&file=agops%2Fplans%2Factive%2Fshared-plan"
+    ]
+    assert ["tmux", "display-message", "A link needs a pane: select a pane row"] in tmux.calls
+    assert not any(call[1] == "switch-client" for call in tmux.calls)
+    assert "load:pos(5)" in _binds(fzf.calls[1][0])  # enter on a plan row keeps the list
+    assert all("plan-" not in label for label in tmux.labels)  # labels only on panes
+
+    # The picker passes the plans of the panes as a generator: each one is left out.
+    view = SessionView(hub, runner=tmux)
+    assert view.plan_entries(plan for plan in ("shared-plan", "second-plan")) == []
+    assert [entry["plan"] for entry in view.plan_entries(iter(["second-plan"]))] == ["shared-plan"]
+
+    # No agent pane: the group line comes first and has nothing above it.
+    fzf = FakeFzf((130, ""))
+    Picker(hub, runner=FakeTmux(panes=PANES.splitlines()[-1]), fzf_runner=fzf).run()
+    assert fzf.calls[0][1].split("\t", 1)[0] == "s:down:down"
+
+
+def test_shift_d_confirms_then_cancels_the_plan_and_ends_its_live_claims(
+    hub: Hub, pick_env: list[list[str]], project_paths: tuple[Path, Path, Path]
+) -> None:
+    write_link(_codex_record())
+    hub.approve_plan("shared-plan")
+    hub.claim_task("shared-plan", "first", "codex", CODEX, project_paths[0])
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "cancel\n%3\tx\n"),
+        (0, "keep\tkeep the plan\n"),  # keep
+        (0, "cancel\n%3\tx\n"),
+        (130, ""),  # esc or q keeps the plan too
+        (0, "cancel\n%3\tx\n"),
+        (0, "cancel\tcancel plan shared-plan\n"),
+        (130, ""),
+    )
+    assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
+    argv, lines = fzf.calls[1]
+    assert lines.splitlines() == ["keep\tkeep the plan", "cancel\tcancel plan shared-plan"]
+    header = argv[argv.index("--header") + 1].splitlines()
+    assert header[0] == "Cancel plan shared-plan: Shared plan?"
+    assert header[-1] == "Live claims end: first (codex)"
+    assert "load:pos(1)" in _binds(argv) and "q:abort" in _binds(argv)
+    assert "--preview" not in argv and len(fzf.calls) == 7
+    plan = load_state(hub.root).plans["shared-plan"]
+    assert plan.cancelled
+    first = plan.tasks["first"]
+    assert (first.status, first.owner, first.lease_until) == ("ready", None, None)
+    assert ["tmux", "display-message", "Cancelled plan shared-plan"] in tmux.calls
+    # The pane drops the cancelled plan; its pages, Artifacts and Jira keys stay.
+    argv, lines = fzf.calls[6]
+    assert "load:pos(2)" in _binds(argv)
+    assert plain(lines).splitlines()[1].endswith("  -")
+    assert "Plans without a live pane" not in lines
+    preview = plain(fzf.previews[-1]["%3"])
+    assert "(none; link one with L" in preview
+    assert "PLATFORM-7" in preview and "/w/p.html" not in preview and "Design" in preview
+    assert tmux.labels.get("%3") is None
+
+
+def test_shift_d_names_a_guess_and_refuses_without_a_plan_or_in_an_agent_session(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _second_plan(hub, plan_file, "cooperation", "Shared cooperation")
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "cancel\n%0\tx\n"),  # the claude pane guesses the plan from its title
+        (130, ""),
+        (0, "cancel\n%3\tx\n"),  # the codex pane has no plan
+        (0, "cancel\nplan-shared-plan\tx\n"),  # a plan row; its group line goes away
+        (0, "cancel\tcancel plan shared-plan\n"),
+        (130, ""),
+    )
+    assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
+    header = fzf.calls[1][0][fzf.calls[1][0].index("--header") + 1].splitlines()
+    assert header[0] == "Cancel plan cooperation: Shared cooperation?"
+    assert header[1] == "This pane does not link the plan: it is a guess from the title."
+    assert not header[-1].startswith("Live claims")
+    assert ["tmux", "display-message", "No plan for this pane; nothing to cancel"] in tmux.calls
+    assert "load:pos(2)" in _binds(fzf.calls[3][0])
+    # D was on row 4; after the cancel, the plan row and its group line are gone.
+    assert "load:pos(2)" in _binds(fzf.calls[5][0])
+    assert "Plans without a live pane" not in fzf.calls[5][1]
+    assert load_state(hub.root).plans["shared-plan"].cancelled
+    assert not load_state(hub.root).plans["cooperation"].cancelled
+
+    monkeypatch.setenv("AGOPS_AGENT_SESSION", "x")
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, "cancel\n%0\tx\n"), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    assert len(fzf.calls) == 2
+    message = "Plan cancellation is unavailable inside an agent session"
+    assert ["tmux", "display-message", message] in tmux.calls
+
+
+def test_plan_entry_details_have_tasks_and_no_cwd_row() -> None:
+    info = PlanInfo(
+        "plan-a", "Plan A", "active", frozenset(), {"t1": "One", "t2": "Two"}, frozenset()
+    )
+    entry = plan_entry(info)
+    entry["tasks"] = [
+        {"id": "t1", "title": "One", "status": "completed", "owner": None},
+        {"id": "t2", "title": "Two", "status": "claimed", "owner": "codex"},
+    ]
+    assert render(entry).splitlines() == [
+        "Plan A", "plan · active · 1/2 tasks done", "",
+        "plan     plan-a  [active]", "         Plan A", "", "Tasks",
+        "  completed t1  One", "  claimed   t2  Two",
+    ]  # fmt: skip
+    items = [item for _, item in detail_rows(entry) if item]
+    assert [(item.kind, item.copy) for item in items] == [
+        ("note", "plan-a"), ("note", "plan-a/t1"), ("note", "plan-a/t2"),
+    ]  # fmt: skip
+    assert "status   [claimed by codex]" in items[2].full

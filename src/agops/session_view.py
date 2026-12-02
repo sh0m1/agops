@@ -85,6 +85,9 @@ PANE_FORMAT = "\t".join(
 )
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
 LABEL_OPTION = "@agops_link"
+MARKER_FORMAT = "\t".join(
+    f"#{{{name}}}" for name in ("pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session")
+)
 OPEN_STATUSES = frozenset({"active", "draft"})
 GUESS_MIN_SHARED = 2
 STOPWORDS = frozenset(
@@ -456,8 +459,10 @@ class SessionView:
         panes: list[Pane] | None = None,
         records: list[dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
-        panes = agent_panes(list_panes(self.runner) if panes is None else panes)
         records = list_links() if records is None else records
+        if panes is None:
+            backfill_markers(records, self.runner)
+        panes = agent_panes(list_panes(self.runner) if panes is None else panes)
         return [self.entry(pane, match_record(pane, records)) for pane in panes]
 
     def enrich(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1027,6 +1032,47 @@ def set_labels(
             if label and pane not in listed:
                 tmux("set-option", "-pu", "-t", pane, LABEL_OPTION, runner=runner)
                 changed += 1
+    return changed
+
+
+def backfill_markers(records: list[dict[str, Any]], runner: Runner | None = None) -> int:
+    """Set `@agops_link_session` on a pane that has no marker; return how many were set.
+
+    A pane qualifies when it has no agops marker and no tmux-agent-status option, and an open
+    link record names it (same pane id and tmux socket). The newest such record wins.
+    """
+    wanted: dict[str, dict[str, Any]] = {}
+    for record in records:
+        where = record.get("tmux")
+        if record.get("ended_at") or not isinstance(where, dict) or not where.get("pane"):
+            continue
+        newest = wanted.get(where["pane"])
+        if newest is None or str(record.get("updated_at") or "") > str(
+            newest.get("updated_at") or ""
+        ):
+            wanted[where["pane"]] = record
+    if not wanted:
+        return 0
+    socket = (tmux("display-message", "-p", "#{socket_path}", runner=runner) or "").strip()
+    if not socket:
+        return 0
+    fields = ("pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session")
+    output = tmux(
+        "list-panes", "-a", "-F", "\t".join(f"#{{{name}}}" for name in fields), runner=runner
+    )
+    changed = 0
+    for line in (output or "").splitlines():
+        parts = (line.split("\t") + [""] * 4)[:4]
+        pane = parts[0]
+        record = wanted.get(pane)
+        if record is None or any(parts[1:]) or record["tmux"].get("socket") != socket:
+            continue
+        value = f"{record['agent']}:{record['session']}"
+        if (
+            tmux("set-option", "-p", "-t", pane, LINK_SESSION_OPTION, value, runner=runner)
+            is not None
+        ):
+            changed += 1
     return changed
 
 

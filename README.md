@@ -128,7 +128,12 @@ state is kept.
 ## tmux session overview
 
 `agops sessions` shows every Claude and Codex pane in tmux with its plan, task, Jira keys, pages,
-and Artifacts. The hook (see above) captures the data per agent session.
+and Artifacts. The hook (see above) captures the data per agent session. It also marks each agent
+pane with the tmux pane option `@agops_link_session` (`claude:<id>` or `codex:<id>`), and the picker
+finds panes by that marker. `tmux-agent-status` is optional: its `@claude_session` and
+`@codex_session` options are used when present. A headless child session (such as `claude -p`)
+does not take over the pane of its parent. `agops sessions labels` also sets the marker on a pane
+that has none, when an open link record names that pane.
 
 | Command | Use |
 |---|---|
@@ -138,7 +143,8 @@ and Artifacts. The hook (see above) captures the data per agent session.
 | `agops sessions link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P] [--agent claude\|codex --session ID]` | Link the pane to a plan, task, or Jira keys. A manual link wins over claims. `--clear` removes it. |
 | `agops sessions labels` | Set the `@agops_link` pane option on every agent pane. |
 
-Bind the picker in `~/.tmux.conf` (needs tmux 3.3 or later for `-T`):
+`agops setup` does not edit `~/.tmux.conf`. Add the `bind a` line yourself (needs tmux 3.3 or
+later for `-T`):
 
 ```tmux
 bind a display-popup -E -w 90% -h 85% -T " agent sessions " "agops sessions pick"

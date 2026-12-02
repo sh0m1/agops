@@ -88,7 +88,8 @@ LABEL_OPTION = "@agops_link"
 MARKER_FORMAT = "\t".join(
     f"#{{{name}}}"
     for name in (
-        "pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session", "pane_current_command"
+        "pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session",
+        "pane_current_command", "pane_current_path",
     )
 )  # fmt: skip
 OPEN_STATUSES = frozenset({"active", "draft"})
@@ -1080,48 +1081,71 @@ def set_labels(
 def backfill_markers(records: list[dict[str, Any]], runner: Runner | None = None) -> int:
     """Set `@agops_link_session` from the open link records; return how many were set.
 
-    A record qualifies for the pane it names (same pane id and tmux socket) when the pane has
-    no tmux-agent-status option. A Claude record needs a pane with no marker that does not run
-    Codex. A Codex record needs a pane that runs `codex`: the Codex hook cannot always reach
-    tmux, so its pane is checked here, and a marker of another Codex session is replaced. The
-    newest record that qualifies wins.
+    Only a pane with no tmux-agent-status option qualifies.
+
+    Claude: a pane with no marker that does not run Codex gets the newest open record that
+    names it (same pane id and tmux socket).
+
+    Codex: the hook often cannot name the pane. Codex can run its hooks in a background
+    server with the environment of another pane, and its sandbox can block the tmux socket.
+    So a pane that runs `codex` gets the newest open Codex record with the same folder, and
+    the marker of another Codex session is replaced. Two Codex panes in one folder cannot
+    be told apart, so they get no marker here.
     """
-    wanted: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        where = record.get("tmux")
-        if record.get("ended_at") or not isinstance(where, dict) or not where.get("pane"):
-            continue
-        wanted.setdefault(where["pane"], []).append(record)
-    if not wanted:
+    open_records = [record for record in records if not record.get("ended_at")]
+    if not open_records:
         return 0
     socket = (tmux("display-message", "-p", "#{socket_path}", runner=runner) or "").strip()
     if not socket:
         return 0
     output = tmux("list-panes", "-a", "-F", MARKER_FORMAT, runner=runner)
+    rows = [(line.split("\t") + [""] * 6)[:6] for line in (output or "").splitlines()]
+
+    def newest(found: list[dict[str, Any]]) -> dict[str, Any] | None:
+        return max(found, key=lambda record: str(record.get("updated_at") or ""), default=None)
+
+    def folder(path: Any) -> str:
+        return os.path.realpath(str(path)) if path else ""
+
+    codex_folders = [folder(row[5]) for row in rows if row[4] == "codex"]
     changed = 0
-    for line in (output or "").splitlines():
-        pane, marker, claude_option, codex_option, command = (line.split("\t") + [""] * 5)[:5]
+    for pane, marker, claude_option, codex_option, command, path in rows:
         if claude_option or codex_option:
             continue
-        newest = sorted(
-            wanted.get(pane, []), key=lambda r: str(r.get("updated_at") or ""), reverse=True
-        )
-        for record in newest:
-            if record["tmux"].get("socket") != socket:
+        if command == "codex":
+            where = folder(path)
+            if not where or codex_folders.count(where) > 1:
                 continue
-            value = f"{record['agent']}:{record['session']}"
-            if record["agent"] == "codex":
-                fits = command == "codex" and (not marker or marker.startswith("codex:"))
-            else:
-                fits = command != "codex" and not marker
-            if not fits:
+            if marker and not marker.startswith("codex:"):
                 continue
-            if marker != value and (
-                tmux("set-option", "-p", "-t", pane, LINK_SESSION_OPTION, value, runner=runner)
-                is not None
-            ):
-                changed += 1
-            break
+            record = newest(
+                [
+                    record
+                    for record in open_records
+                    if record["agent"] == "codex" and folder(record.get("cwd")) == where
+                ]
+            )
+        elif marker:
+            continue
+        else:
+            record = newest(
+                [
+                    record
+                    for record in open_records
+                    if record["agent"] == "claude"
+                    and isinstance(record.get("tmux"), dict)
+                    and record["tmux"].get("pane") == pane
+                    and record["tmux"].get("socket") == socket
+                ]
+            )
+        if record is None:
+            continue
+        value = f"{record['agent']}:{record['session']}"
+        if marker != value and (
+            tmux("set-option", "-p", "-t", pane, LINK_SESSION_OPTION, value, runner=runner)
+            is not None
+        ):
+            changed += 1
     return changed
 
 

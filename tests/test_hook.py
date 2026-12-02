@@ -387,18 +387,6 @@ def test_capture_codex_marks_the_pane_only_when_codex_is_its_command(tmp_path: P
     assert worker["records"]["codex-s1"]["tmux"] is None
     assert not [call for call in worker["calls"] if call[0] == "set-option"]
 
-    # Codex can block the tmux socket: tmux gives no answer. The record then names the pane
-    # from the environment, and no pane option is written.
-    blocked = run_capture(
-        [event("SessionStart", source="startup"), event("UserPromptSubmit", prompt="next")],
-        tmp_path,
-        agent="codex",
-        pane_command="",
-    )
-    assert blocked["options"] == {}
-    assert blocked["records"]["codex-s1"]["tmux"]["pane"] == "%9"
-    assert not [call for call in blocked["calls"] if call[0] == "set-option"]
-
 
 def test_capture_headless_claude_leaves_the_pane_alone(tmp_path: Path) -> None:
     events = [event("SessionStart", source="startup"), event("SessionEnd", reason="other")]

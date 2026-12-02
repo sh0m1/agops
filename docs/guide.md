@@ -609,7 +609,9 @@ Once a session is declared, the brief hides tasks of other tiers and counts them
 ### tmux session overview
 
 `agops sessions list|show|pick|link|labels` shows each agent pane in tmux with its plan, task, Jira
-keys, pages, and Artifacts. Bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
+keys, pages, and Artifacts. The hook marks each agent pane with `@agops_link_session`, and the
+picker finds panes by it; `tmux-agent-status` is optional. `agops setup` does not edit
+`~/.tmux.conf`, so add the binding yourself: bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
 "agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
 `enter` jumps to the pane, `l` or `o` goes into the details of the pane, `J` opens the Jira issue,
 `n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `D` cancels the

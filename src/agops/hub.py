@@ -33,7 +33,7 @@ from .policy import (
 )
 from .security import SECRET_PATTERNS, validate_content
 from .sessions import record_session, resolve_model, state_root
-from .state import PlanState, State, load_plan, load_state, validate_plan
+from .state import PlanState, State, load_plan, load_state, load_yaml, validate_plan
 from .todos import plain_text
 
 Mutation = Callable[[State], tuple[dict[str, Any], str]]
@@ -257,7 +257,7 @@ class Hub:
             if path == policy_path(self.root):
                 parse_policy(content)
             if "/plans/" in path.as_posix() and path.suffix == ".yaml":
-                plan = yaml.safe_load(content)
+                plan = load_yaml(content)
                 if not isinstance(plan, dict):
                     raise ValueError(f"Invalid plan file: {path}")
                 validate_plan(plan)
@@ -322,7 +322,7 @@ class Hub:
     def draft_plan(self, source: Path, actor: str, session: str) -> dict[str, Any]:
         text = source.read_text(encoding="utf-8")
         validate_content(text, source.name)
-        plan = yaml.safe_load(text)
+        plan = load_yaml(text)
         if not isinstance(plan, dict):
             raise ValueError("Plan input must be a YAML object")
         validate_plan(plan, self.policy())
@@ -1104,13 +1104,13 @@ class Hub:
         matches: list[str] = []
         project_file = self.root / "memory" / "projects" / f"{project_id}.yaml"
         if project_file.exists():
-            definition = yaml.safe_load(project_file.read_text(encoding="utf-8")) or {}
+            definition = load_yaml(project_file.read_text(encoding="utf-8")) or {}
             if definition.get("workspace"):
                 matches.append(str(definition["workspace"]))
         root = self.root / "memory" / "workspaces"
         if root.exists():
             for path in sorted(root.glob("*.yaml")):
-                definition = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                definition = load_yaml(path.read_text(encoding="utf-8")) or {}
                 projects = definition.get("projects", [])
                 if any(project.get("id") == project_id for project in projects):
                     matches.append(str(definition["id"]))
@@ -1275,5 +1275,5 @@ def read_frontmatter(path: Path) -> dict[str, Any]:
     if not text.startswith("---\n"):
         return {}
     frontmatter = text.split("---", 2)[1]
-    parsed = yaml.safe_load(frontmatter)
+    parsed = load_yaml(frontmatter)
     return parsed if isinstance(parsed, dict) else {}

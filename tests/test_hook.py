@@ -110,7 +110,7 @@ process.stdout.write(JSON.stringify({ before, after, compact, stop, checkedHead,
 CAPTURE_HARNESS = """
 const { captureLink } = await import(%(hook)s);
 const options = {};
-const store = new Map();
+const store = new Map(Object.entries(%(seed)s));
 const calls = [];
 const files = %(files)s;
 const dependencies = {
@@ -149,6 +149,7 @@ def run_capture(
     agent: str = "claude",
     env: dict | None = None,
     pane_command: str = "claude",
+    seed: dict | None = None,
 ) -> dict:
     """Feed hook events to captureLink with an in-memory link store and a fake tmux."""
     program = CAPTURE_HARNESS % {
@@ -158,6 +159,7 @@ def run_capture(
         "agent": json.dumps(agent),
         "env": json.dumps(env or {}),
         "command": json.dumps(pane_command),
+        "seed": json.dumps(seed or {}),
     }
     output = subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", program],
@@ -398,3 +400,57 @@ def test_capture_headless_claude_leaves_the_pane_alone(tmp_path: Path) -> None:
         interactive = run_capture([event("SessionStart", source="startup")], tmp_path, env=env)
         assert interactive["options"]["@agops_link_session"] == "claude:s1"
         assert interactive["records"]["claude-s1"]["tmux"]["pane"] == "%9"
+
+
+def _sets(result: dict) -> list[list[str]]:
+    return [call for call in result["calls"] if call[0] == "set-option"]
+
+
+def test_capture_a_prompt_creates_the_record_and_marker_without_a_session_start(
+    tmp_path: Path,
+) -> None:
+    result = run_capture([event("UserPromptSubmit", prompt="hello")], tmp_path)
+    record = result["records"]["claude-s1"]
+    assert record["tmux"] == {"socket": "/tmp/tmux-1/default", "pane": "%9"}
+    assert result["options"]["@agops_link_session"] == "claude:s1"
+    # A second prompt finds the pane in place and makes no tmux call.
+    again = run_capture(
+        [event("UserPromptSubmit", prompt="a"), event("UserPromptSubmit", prompt="b")], tmp_path
+    )
+    assert len([c for c in _sets(again) if "@agops_link_session" in c]) == 1
+
+
+def test_capture_a_claim_event_repairs_a_record_without_a_pane(tmp_path: Path) -> None:
+    claim = tool("mcp__agops__hub_claim_task", {"plan_id": "shared-plan", "task_id": "first"}, "ok")
+    headless = run_capture(
+        [event("UserPromptSubmit", prompt="hello"), claim],
+        tmp_path,
+        env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"},
+    )
+    assert headless["records"]["claude-s1"]["tmux"] is None
+    assert not _sets(headless)
+
+    old = {"version": 1, "agent": "claude", "session": "s1", "tmux": None}
+    result = run_capture([claim], tmp_path, seed={"claude-s1": old})
+    assert result["records"]["claude-s1"]["tmux"]["pane"] == "%9"
+    assert result["options"]["@agops_link_session"] == "claude:s1"
+    assert result["options"]["@agops_link"] == "shared-plan/first"
+
+
+def test_capture_a_changed_pane_updates_the_record_and_the_same_pane_makes_no_call(
+    tmp_path: Path,
+) -> None:
+    start = event("SessionStart", source="startup")
+    claim = tool("mcp__agops__hub_claim_task", {"plan_id": "shared-plan", "task_id": "first"}, "ok")
+    same = run_capture([start, claim], tmp_path)
+    marker_sets = [c for c in _sets(same) if "@agops_link_session" in c]
+    assert len(marker_sets) == 1  # only the SessionStart call
+
+    old = {"version": 1, "agent": "claude", "session": "s1", "tmux": {"socket": "x", "pane": "%4"}}
+    moved = run_capture([claim], tmp_path, seed={"claude-s1": old})
+    assert moved["records"]["claude-s1"]["tmux"] == {"socket": "/tmp/tmux-1/default", "pane": "%9"}
+    assert moved["options"]["@agops_link_session"] == "claude:s1"
+
+    current = {**old, "tmux": {"socket": "x", "pane": "%9"}}
+    kept = run_capture([claim], tmp_path, seed={"claude-s1": current})
+    assert not [c for c in _sets(kept) if "@agops_link_session" in c]

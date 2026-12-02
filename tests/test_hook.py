@@ -114,12 +114,13 @@ const store = new Map();
 const calls = [];
 const files = %(files)s;
 const dependencies = {
-  agent: 'claude',
+  agent: %(agent)s,
   readLink: (agent, session) => structuredClone(store.get(`${agent}-${session}`) ?? null),
   writeLink: (record) => store.set(`${record.agent}-${record.session}`, structuredClone(record)),
   tmux: (args) => {
     calls.push(args);
     if (args[0] === 'show-options') return options[args.at(-1)] ?? '';
+    if (args[0] === 'display-message') return %(command)s;
     if (args[0] === 'set-option' && args[1] === '-p') options[args[4]] = args[5];
     if (args[0] === 'set-option' && args[1] === '-pu') delete options[args[4]];
     return '';
@@ -130,7 +131,7 @@ const dependencies = {
   },
   planIds: () => ['shared-plan', 'shared-plan-extra', 'other-plan'],
   jiraProjects: () => ['PLATFORM', 'OPS'],
-  env: { TMUX: '/tmp/tmux-1/default,1,0', TMUX_PANE: '%%9' },
+  env: { TMUX: '/tmp/tmux-1/default,1,0', TMUX_PANE: '%%9', ...%(env)s },
 };
 const changed = [];
 for (const input of %(events)s) {
@@ -141,12 +142,22 @@ process.stdout.write(JSON.stringify({ records, calls, options, changed }));
 """
 
 
-def run_capture(events: list[dict], tmp_path: Path, files: dict | None = None) -> dict:
+def run_capture(
+    events: list[dict],
+    tmp_path: Path,
+    files: dict | None = None,
+    agent: str = "claude",
+    env: dict | None = None,
+    pane_command: str = "claude",
+) -> dict:
     """Feed hook events to captureLink with an in-memory link store and a fake tmux."""
     program = CAPTURE_HARNESS % {
         "hook": json.dumps(HOOK.as_uri()),
         "files": json.dumps(files or {}),
         "events": json.dumps(events),
+        "agent": json.dumps(agent),
+        "env": json.dumps(env or {}),
+        "command": json.dumps(pane_command),
     }
     output = subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", program],
@@ -358,3 +369,32 @@ def test_hook_writes_a_private_link_file_and_survives_bad_input(tmp_path: Path) 
     record = json.loads(link.read_text())
     assert (record["agent"], record["plan"], record["task"]) == ("codex", "shared-plan", "first")
     assert not list(link.parent.glob(".*.tmp"))
+
+
+def test_capture_codex_marks_the_pane_only_when_codex_is_its_command(tmp_path: Path) -> None:
+    owned = run_capture(
+        [event("SessionStart", source="startup")], tmp_path, agent="codex", pane_command="codex"
+    )
+    assert owned["options"] == {"@agops_link_session": "codex:s1"}
+    assert owned["records"]["codex-s1"]["tmux"]["pane"] == "%9"
+
+    worker = run_capture(
+        [event("SessionStart", source="startup")], tmp_path, agent="codex", pane_command="claude"
+    )
+    assert worker["options"] == {}
+    assert worker["records"]["codex-s1"]["tmux"] is None
+    assert not [call for call in worker["calls"] if call[0] == "set-option"]
+
+
+def test_capture_headless_claude_leaves_the_pane_alone(tmp_path: Path) -> None:
+    events = [event("SessionStart", source="startup"), event("SessionEnd", reason="other")]
+    headless = run_capture(events, tmp_path, env={"CLAUDE_CODE_ENTRYPOINT": "sdk-cli"})
+    assert headless["options"] == {}
+    assert headless["records"]["claude-s1"]["tmux"] is None
+    assert not [call for call in headless["calls"] if call[0] == "set-option"]
+    assert headless["records"]["claude-s1"]["ended_at"]
+
+    for env in ({"CLAUDE_CODE_ENTRYPOINT": "cli"}, {}):
+        interactive = run_capture([event("SessionStart", source="startup")], tmp_path, env=env)
+        assert interactive["options"]["@agops_link_session"] == "claude:s1"
+        assert interactive["records"]["claude-s1"]["tmux"]["pane"] == "%9"

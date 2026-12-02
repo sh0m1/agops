@@ -168,7 +168,8 @@ note, because there is no pane to jump to.
 | `J` | Open the Jira issue |
 | `n` | Open the plan note in Obsidian |
 | `L` | Link or clear plan, task, and Jira keys |
-| `D` | Cancel the plan of the row (asks first) |
+| `tab` | Mark or unmark the row (panes and plans); the group line does not count |
+| `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `r` | Refresh Jira now |
 | `/` or `i` | Search |
 | `ctrl-d` / `ctrl-u`, `ctrl-e` / `ctrl-y` | Scroll the preview by half a page or by one line |
@@ -178,6 +179,11 @@ note, because there is no pane to jump to.
 cursor on `keep`; `esc` or `q` also keeps the plan. The list names the live claims of the plan, and
 the cancel ends them in the same hub event. A cancelled plan leaves the active plans, the brief,
 and the picker. Its history and note stay. If the plan of a pane is only a guess, the list says so.
+With marks, `D` cancels the plans of all marked rows after one confirm list (`cancel N plans`;
+it names the first 12 plans, then "and N more"). A row without a plan is skipped and named in the
+message. One plan that fails does not stop the rest; the message says `Cancelled N plans` and
+`; failed: <id>: <reason>` for each failure. `enter` and the other keys still act on the row under
+the cursor only. Marks clear when the list reloads.
 `D` is refused inside an agent session (`AGOPS_AGENT_SESSION`), the same as `agops plan cancel`.
 
 In the details, the right side keeps the lines of the preview and gets a cursor. The cursor

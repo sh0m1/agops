@@ -1164,7 +1164,8 @@ def link_session(
 # shows the input for a search. esc goes back to normal mode, then clears the filter,
 # then closes the list. ctrl-j, ctrl-k and the arrow keys move in both modes.
 # l (or o) goes into the details of a pane: the rows on the right get the cursor, and h or
-# esc comes back. L links a plan, a task or Jira keys. D cancels the plan of the row.
+# esc comes back. L links a plan, a task or Jira keys. tab marks rows; D cancels the plans
+# of the marked rows, or of the row under the cursor when no row has a mark.
 PICK_ACTIONS = {
     "l": "details", "o": "details", "J": "jira", "n": "note", "L": "link", "r": "refresh",
     "D": "cancel",
@@ -1172,10 +1173,12 @@ PICK_ACTIONS = {
 PICK_HELP = (
     (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"), ("esc", "back"),
      ("q", "quit")),
-    (("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan"), ("r", "refresh")),
+    (("tab", "mark"), ("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan(s)"),
+     ("r", "refresh")),
 )  # fmt: skip
 CONFIRM_HELP = ((("j", "down to cancel"), ("enter", "choose"), ("esc/q", "keep")),)
 CANCEL_REASON = "Cancelled in the sessions popup"
+CANCEL_LIST_CAP = 12  # plans named in the confirm list before "and N more"
 NOTIFY_MS = 3000  # how long a message stays in the tmux status line
 PLAN_GROUP = "Plans without a live pane"
 DETAIL_ACTIONS = {"l": "open", "o": "open", "y": "copy", "h": "back"}
@@ -1226,6 +1229,7 @@ def vim_options(
     help_text: str,
     quit: str | None = None,
     skip: bool = False,
+    marks_for: str | None = None,
 ) -> list[str]:
     """fzf options for a list that opens in normal mode; see PICK_ACTIONS.
 
@@ -1233,6 +1237,9 @@ def vim_options(
     (empty for enter). `scroll` is "preview" or "list": what ctrl-d and ctrl-u move. q
     aborts, or with `quit` prints that name and accepts, so that esc and q can differ.
     With `skip`, the moves go on past the rows that open nothing (see `detail_lines`).
+    With `marks_for` (a list run with --multi), fzf prints the marked rows instead of the
+    row under the cursor when any row has a mark. So enter and every action key except
+    `marks_for` clear the marks first and keep acting on the row under the cursor.
     """
     letters = ",".join(["j", "k", "g", "G", "q", "/", "i", *actions])
     half = "preview-half-page" if scroll == "preview" else "half-page"
@@ -1271,6 +1278,14 @@ def vim_options(
         "--no-input", "--with-shell", "sh -c", "--ansi", "--highlight-line",
         "--footer", help_text,
     ]  # fmt: skip
+    if marks_for is not None:
+        # The last bind of a key wins in fzf, so these replace the plain ones above.
+        binds.append("enter:clear-selection+print()+accept")
+        binds += [
+            f"{key}:clear-selection+print({name})+accept"
+            for key, name in actions.items()
+            if name != marks_for
+        ]
     for bind in binds:  # one option each: a transform takes the rest of its option
         options += ["--bind", bind]
     return options
@@ -1449,12 +1464,15 @@ class Picker:
                     return 0
                 options = [
                     "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse",
-                    "--no-sort", "--cycle", "--prompt", "/", "--border=none",
-                    "--ellipsis", "\u2026",
+                    "--no-sort", "--cycle", "--multi", "--prompt", "/", "--border=none",
+                    "--color", f"selected-bg:{SELECTED_BACKGROUND}", "--ellipsis", "\u2026",
                     "--preview",
                     f"cat {shlex.quote(str(self.preview_dir))}/{{1}}.txt 2>/dev/null",
                     "--preview-window", "right,60%,wrap,border-left",
-                    *vim_options(PICK_ACTIONS, "preview", key_help(PICK_HELP), skip=True),
+                    *vim_options(
+                        PICK_ACTIONS, "preview", key_help(PICK_HELP), skip=True,
+                        marks_for="cancel",
+                    ),
                     "--bind", f"load:pos({position})",
                     *self.take_status(),
                 ]  # fmt: skip
@@ -1463,10 +1481,16 @@ class Picker:
                     raise ValueError("fzf is not installed")
                 if code != 0 or len(out) < 2:
                     return 0  # esc, ctrl-c or no match
-                key, pane_id = out[0], out[1].split("\t", 1)[0]
-                entry = next((row for row in self.rows if row and row["pane"] == pane_id), None)
-                if entry is None:
+                key = out[0]
+                chosen = []  # the rows of the output: the marked rows, or the cursor row
+                for line in out[1:]:
+                    row_id = line.split("\t", 1)[0]
+                    found = next((r for r in self.rows if r and r["pane"] == row_id), None)
+                    if found is not None and found not in chosen:
+                        chosen.append(found)
+                if not chosen:
                     continue  # the group line, in a filtered list
+                entry = chosen[0]
                 position = self.rows.index(entry) + 1
                 plan_row = entry.get("kind") == "plan"
                 if key == "" and plan_row:
@@ -1487,7 +1511,7 @@ class Picker:
                     if self.relink(entry):
                         self.load()
                 elif key == "cancel":
-                    if self.cancel(entry):
+                    if self.cancel(chosen):
                         self.load()
                         position = self.stop(position)
                 elif key == "refresh":
@@ -1526,57 +1550,100 @@ class Picker:
             position += 1 if position < len(self.rows) else -1
         return position
 
-    def cancel(self, entry: dict[str, Any]) -> bool:
-        """Ask, then cancel the plan of the row; return True when the plan was cancelled.
+    def cancel(self, entries: list[dict[str, Any]]) -> bool:
+        """Ask once, then cancel the plans of the rows; return True when one was cancelled.
 
-        The confirm list opens on keep. Live claims of the plan end in the same hub event.
+        The confirm list opens on keep. Live claims of a plan end in the same hub event as
+        its cancel. Rows without a plan are skipped and named in the message. A plan that
+        cannot be cancelled does not stop the others.
         """
-        plan = entry.get("plan")
-        if not plan:
+        plans: dict[str, dict[str, Any]] = {}  # the first row of each plan
+        for entry in entries:
+            if entry.get("plan"):
+                plans.setdefault(entry["plan"], entry)
+        skipped = [entry["target"] for entry in entries if not entry.get("plan")]
+        if not plans:
             self.notify("No plan for this pane; nothing to cancel")
             return False
         if os.environ.get("AGOPS_AGENT_SESSION"):
             self.notify("Plan cancellation is unavailable inside an agent session")
             return False
-        info = self.view.plans.get(plan)
-        plan_state = load_state(self.hub.root).plans.get(plan) or PlanState(plan)
-        claims = sorted(
-            (task_id, task.owner or "-")
-            for task_id, task in plan_state.tasks.items()
-            if task.actively_claimed()
-        )
-        title = f": {info.title}" if info and info.title else ""
-        header = [f"Cancel plan {plan}{title}?"]
-        if entry.get("guess"):
-            header.append(
-                f"This pane does not link the plan: it is a guess from the {entry['source']}."
+        many = len(plans) > 1
+        states = load_state(self.hub.root).plans
+        title_of = {}
+        for plan in plans:
+            info = self.view.plans.get(plan)
+            title_of[plan] = f": {info.title}" if info and info.title else ""
+        claims_of = {
+            plan: sorted(
+                (task_id, task.owner or "-")
+                for task_id, task in (states.get(plan) or PlanState(plan)).tasks.items()
+                if task.actively_claimed()
             )
+            for plan in plans
+        }
+        if many:
+            header = [f"Cancel {len(plans)} plans?"]
+            header += [f"  {plan}{title_of[plan]}" for plan in list(plans)[:CANCEL_LIST_CAP]]
+            if len(plans) > CANCEL_LIST_CAP:
+                header.append(f"  and {len(plans) - CANCEL_LIST_CAP} more")
+        else:
+            (plan,) = plans
+            header = [f"Cancel plan {plan}{title_of[plan]}?"]
+        for plan, entry in plans.items():
+            if entry.get("guess"):
+                prefix = f"The pane of {plan} does not" if many else "This pane does not"
+                header.append(f"{prefix} link the plan: it is a guess from the {entry['source']}.")
+        if skipped:
+            header.append("No plan, skipped: " + ", ".join(skipped))
         header.append(
-            "It leaves the active plans, the brief and this list. Its history and note stay."
+            "They leave the active plans, the brief and this list. Their history and notes stay."
+            if many
+            else "It leaves the active plans, the brief and this list. Its history and note stay."
         )
-        if claims:
-            header.append(
-                "Live claims end: " + ", ".join(f"{task} ({owner})" for task, owner in claims)
-            )
-        header.append("To cancel, press j, then enter. Enter on keep, esc or q keeps the plan.")
-        lines = ["keep\tkeep the plan", f"cancel\tcancel plan {plan}"]
+        for plan, claims in claims_of.items():
+            if claims:
+                ending = ", ".join(f"{task} ({owner})" for task, owner in claims)
+                header.append(
+                    f"Live claims end: {plan}: {ending}" if many else f"Live claims end: {ending}"
+                )
+        keep = "keep the plans" if many else "keep the plan"
+        header.append(
+            "To cancel, press j, then enter. Enter on keep, esc or q keeps "
+            + ("the plans." if many else "the plan.")
+        )
+        what = f"{len(plans)} plans" if many else f"plan {next(iter(plans))}"
+        lines = [f"keep\t{keep}", f"cancel\tcancel {what}"]
         options = [
             "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--no-sort",
-            "--header", "\n".join(header), "--border-label", " cancel plan ", "--prompt", "/",
+            "--header", "\n".join(header),
+            "--border-label", " cancel plans " if many else " cancel plan ", "--prompt", "/",
             *vim_options({}, "list", key_help(CONFIRM_HELP)),
             "--bind", "load:pos(1)",
         ]  # fmt: skip
         code, out = fzf(lines, options, self.fzf_runner)
         if code != 0 or not out or out[0].split("\t", 1)[0] != "cancel":
-            self.notify(f"Kept plan {plan}")
+            self.notify("Kept the plans" if many else f"Kept plan {next(iter(plans))}")
             return False
-        try:
-            self.hub.cancel_plan(plan, CANCEL_REASON, release_claims=True)
-        except ValueError as exc:
-            self.notify(str(exc))
-            return False
-        self.notify(f"Cancelled plan {plan}")
-        return True
+        done: list[str] = []
+        failed: list[str] = []
+        for plan in plans:
+            try:
+                self.hub.cancel_plan(plan, CANCEL_REASON, release_claims=True)
+            except ValueError as exc:
+                failed.append(f"{plan}: {exc}")
+            else:
+                done.append(plan)
+        if not many:
+            message = failed[0] if failed else f"Cancelled plan {done[0]}"
+            self.notify(message + ("; no plan: " + ", ".join(skipped) if skipped else ""))
+            return bool(done)
+        message = f"Cancelled {len(done)} plans"
+        message += "".join(f"; failed: {item}" for item in failed)
+        if skipped:
+            message += "; no plan: " + ", ".join(skipped)
+        self.notify(message)
+        return bool(done)
 
     def details(self, entry: dict[str, Any]) -> str:
         """The rows of one pane with a cursor; return back, quit or jump.

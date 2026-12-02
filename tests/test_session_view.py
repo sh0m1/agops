@@ -1159,3 +1159,128 @@ def test_plan_entry_details_have_tasks_and_no_cwd_row() -> None:
         ("note", "plan-a"), ("note", "plan-a/t1"), ("note", "plan-a/t2"),
     ]  # fmt: skip
     assert "status   [claimed by codex]" in items[2].full
+
+
+# Cancel several plans with tab marks
+
+
+def _three_plans(hub: Hub, plan_file: Path) -> None:
+    _second_plan(hub, plan_file, "second-plan", "Second plan")
+    _second_plan(hub, plan_file, "third-plan", "Third plan")
+    hub.approve_plan("shared-plan")
+
+
+MARKED = "cancel\nplan-second-plan\tx\nplan-shared-plan\tx\nplan-third-plan\tx\n"
+
+
+def test_marked_rows_use_multi_and_only_d_keeps_the_marks(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    fzf = FakeFzf((130, ""))
+    Picker(hub, runner=FakeTmux(), fzf_runner=fzf).run()
+    argv = fzf.calls[0][0]
+    binds = _binds(argv)
+    assert "--multi" in argv
+    assert "D:print(cancel)+accept" in binds  # no clear-selection: D acts on the marks
+    # The last bind of a key wins: the other keys clear the marks, so fzf prints the cursor row.
+    assert binds.index("enter:clear-selection+print()+accept") > binds.index("enter:print()+accept")
+    assert "l:clear-selection+print(details)+accept" in binds
+    assert "D:clear-selection+print(cancel)+accept" not in binds
+    assert "tab" in plain(argv[argv.index("--footer") + 1])
+
+
+def test_d_cancels_all_marked_plans_after_one_confirm(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]], project_paths: tuple[Path, Path, Path]
+) -> None:
+    _three_plans(hub, plan_file)
+    hub.claim_task("shared-plan", "first", "codex", CODEX, project_paths[0])
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, MARKED), (0, "cancel\tcancel 3 plans\n"), (130, ""))
+    assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
+    assert len(fzf.calls) == 3  # one confirm for all
+    argv, lines = fzf.calls[1]
+    assert lines.splitlines() == ["keep\tkeep the plans", "cancel\tcancel 3 plans"]
+    header = argv[argv.index("--header") + 1].splitlines()
+    assert header[0] == "Cancel 3 plans?"
+    assert header[1:4] == [
+        "  second-plan: Second plan",
+        "  shared-plan: Shared plan",
+        "  third-plan: Third plan",
+    ]
+    assert "Live claims end: shared-plan: first (codex)" in header
+    assert header[-1].startswith("To cancel, press j, then enter.")
+    assert "load:pos(1)" in _binds(argv)
+    states = load_state(hub.root).plans
+    assert all(states[p].cancelled for p in ("second-plan", "shared-plan", "third-plan"))
+    assert _said(tmux, "Cancelled 3 plans")
+    argv = fzf.calls[2][0]
+    assert plain(argv[argv.index("--header") + 1]) == "Cancelled 3 plans"
+
+
+def test_keep_cancels_none_of_the_marked_plans(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]]
+) -> None:
+    _three_plans(hub, plan_file)
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, MARKED), (0, "keep\tkeep the plans\n"), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    states = load_state(hub.root).plans
+    assert not any(states[p].cancelled for p in ("second-plan", "shared-plan", "third-plan"))
+    assert _said(tmux, "Kept the plans")
+
+
+def test_a_marked_pane_without_a_plan_is_skipped_and_named(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]]
+) -> None:
+    _three_plans(hub, plan_file)
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "cancel\n%3\tx\nplan-second-plan\tx\nplan-third-plan\tx\n"),
+        (0, "cancel\tcancel 2 plans\n"),
+        (0, "cancel\n%3\tx\n"),  # only a pane without a plan: nothing to ask
+        (130, ""),
+    )
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    header = fzf.calls[1][0][fzf.calls[1][0].index("--header") + 1].splitlines()
+    assert header[0] == "Cancel 2 plans?"
+    assert "No plan, skipped: 0:2.1" in header
+    states = load_state(hub.root).plans
+    assert states["second-plan"].cancelled and states["third-plan"].cancelled
+    assert not states["shared-plan"].cancelled
+    assert _said(tmux, "Cancelled 2 plans; no plan: 0:2.1")
+    assert _said(tmux, "No plan for this pane; nothing to cancel")
+    assert len(fzf.calls) == 4
+
+
+def test_one_failed_cancel_does_not_stop_the_others(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _three_plans(hub, plan_file)
+    real = hub.cancel_plan
+
+    def flaky(plan: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        if plan == "shared-plan":
+            raise ValueError("Plan is busy")
+        return real(plan, *args, **kwargs)
+
+    monkeypatch.setattr(hub, "cancel_plan", flaky)
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, MARKED), (0, "cancel\tcancel 3 plans\n"), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    states = load_state(hub.root).plans
+    assert states["second-plan"].cancelled and states["third-plan"].cancelled
+    assert not states["shared-plan"].cancelled
+    assert _said(tmux, "Cancelled 2 plans; failed: shared-plan: Plan is busy")
+
+
+def test_many_marked_plans_list_twelve_and_count_the_rest(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]]
+) -> None:
+    for index in range(14):
+        _second_plan(hub, plan_file, f"extra-{index:02d}", f"Extra {index}")
+    ids = "".join(f"plan-extra-{index:02d}\tx\n" for index in range(14))
+    fzf = FakeFzf((0, f"cancel\n{ids}"), (0, "keep\tkeep the plans\n"), (130, ""))
+    Picker(hub, runner=FakeTmux(), fzf_runner=fzf).run()
+    header = fzf.calls[1][0][fzf.calls[1][0].index("--header") + 1].splitlines()
+    assert header[0] == "Cancel 14 plans?" and header[12] == "  extra-11: Extra 11"
+    assert header[13] == "  and 2 more"

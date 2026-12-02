@@ -127,6 +127,7 @@ class FakeTmux:
                             fields[6],
                             fields[8],
                             fields[3],
+                            fields[4],
                         ]
                     )
                     + "\n"
@@ -275,19 +276,17 @@ def test_backfill_sets_the_marker_only_for_an_open_record_on_the_same_pane_and_s
     here = "/tmp/tmux-1/default"
     panes = "\n".join(
         [
-            _marker_line("codex", "").replace("%7", "%1"),
+            _marker_line("zsh", "").replace("%7", "%1"),
             _marker_line("zsh", "").replace("%7", "%2"),
             _marker_line("zsh", "").replace("%7", "%3"),
             _marker_line("zsh", "").replace("%7", "%4"),
             _marker_line("zsh", f"claude:{CLAUDE}").replace("%7", "%5"),
             _marker_line("zsh", "", claude=CLAUDE).replace("%7", "%6"),
-            _marker_line("zsh", "").replace("%7", "%8"),
-            _marker_line("codex", "codex:ended-session").replace("%7", "%9"),
-            _marker_line("codex", "").replace("%7", "%10"),
+            _marker_line("codex", "").replace("%7", "%8"),
         ]
     )
     older = record("claude", "old", "%1", here, updated_at="2026-11-01T00:00:00Z")
-    newer = record("codex", CODEX, "%1", here, updated_at="2026-11-02T00:00:00Z")
+    newer = record("claude", "new", "%1", here, updated_at="2026-11-02T00:00:00Z")
     records = [
         older,
         newer,
@@ -297,25 +296,51 @@ def test_backfill_sets_the_marker_only_for_an_open_record_on_the_same_pane_and_s
         record("claude", "marked", "%5", here),
         record("claude", "tracked", "%6", here),
         new_link("claude", "no-tmux"),
-        # A Codex record counts only on a pane that runs codex: the Codex hook cannot always
-        # ask tmux, so a `codex exec` worker under another agent can name that agent's pane.
-        record("claude", "shell", "%8", here, updated_at="2026-11-01T00:00:00Z"),
-        record("codex", "worker", "%8", here, updated_at="2026-11-02T00:00:00Z"),
-        record("codex", "resumed", "%9", here),  # replaces the marker of an ended Codex session
-        record("claude", "wrong-agent", "%10", here),  # a Claude record never marks a Codex pane
+        record("codex", "wrong-agent", "%4", here),  # a Codex record never follows its pane id
+        record("claude", "on-codex", "%8", here),  # a Claude record never marks a Codex pane
     ]
     fake = FakeTmux(panes)
-    assert backfill_markers(records, fake) == 3
-    assert fake.markers == {
-        "%1": f"codex:{CODEX}",
-        "%8": "claude:shell",
-        "%9": "codex:resumed",
-    }
-    assert backfill_markers(records, fake) == 0  # nothing left to change
+    assert backfill_markers(records, fake) == 1
+    assert fake.markers == {"%1": "claude:new"}
     assert backfill_markers(records[:0], fake) == 0
 
 
-# Link store
+def test_backfill_marks_a_codex_pane_from_the_newest_open_record_of_its_folder() -> None:
+    def record(session: str, cwd: str, updated: str, **extra: Any) -> dict:
+        link = new_link("codex", session)
+        # The Codex hook can name a pane that is not its own: the pane id must not count.
+        link.update(cwd=cwd, updated_at=updated, tmux={"socket": "/s", "pane": "%1"}, **extra)
+        return link
+
+    def pane(pane_id: str, command: str, marker: str, cwd: str, codex: str = "") -> str:
+        line = _marker_line(command, marker, codex=codex)
+        return line.replace("%7", pane_id).replace("/w/d", cwd)
+
+    panes = "\n".join(
+        [
+            pane("%1", "zsh", "", "/w/one"),  # not a Codex pane
+            pane("%2", "codex", "", "/w/one"),
+            pane("%3", "codex", "codex:ended-session", "/w/two"),  # stale marker is replaced
+            pane("%4", "codex", "", "/w/twins"),  # two Codex panes in one folder: no marker
+            pane("%5", "codex", "", "/w/twins"),
+            pane("%6", "codex", "", "/w/three", codex="tracked-by-status-tool"),
+            pane("%8", "codex", "claude:other", "/w/four"),  # another agent's marker stays
+            pane("%9", "codex", "", "/w/none"),  # no record for the folder
+        ]
+    )
+    records = [
+        record("one-old", "/w/one", "2026-11-01T00:00:00Z"),
+        record("one-new", "/w/one", "2026-11-02T00:00:00Z"),
+        record("one-ended", "/w/one", "2026-11-03T00:00:00Z", ended_at="2026-11-03T00:00:00Z"),
+        record("two", "/w/two", "2026-11-01T00:00:00Z"),
+        record("twin", "/w/twins", "2026-11-01T00:00:00Z"),
+        record("three", "/w/three", "2026-11-01T00:00:00Z"),
+        record("four", "/w/four", "2026-11-01T00:00:00Z"),
+    ]
+    fake = FakeTmux(panes)
+    assert backfill_markers(records, fake) == 2
+    assert fake.markers == {"%2": "codex:one-new", "%3": "codex:two"}
+    assert backfill_markers(records, fake) == 0  # nothing left to change
 
 
 def test_link_round_trip_is_atomic_and_private(state_dir: Path) -> None:

@@ -546,6 +546,8 @@ export function captureLink(input, event, cwd, dependencies = {}) {
   } else if (event === 'UserPromptSubmit') {
     const keys = jiraKeys(input.prompt, jiraProjects());
     if (keys.length) addJiraKeys(ensure(), keys, 'prompt');
+    // An old session, started before the hook existed, shows up after its next prompt.
+    if (pane && record?.tmux?.pane !== pane) ensure();
   } else if (event === 'PostToolUse') {
     const tool = String(input.tool_name || '');
     const toolInput = input.tool_input || {};
@@ -588,16 +590,23 @@ export function captureLink(input, event, cwd, dependencies = {}) {
     }
   }
 
+  // Any event repairs a missing or stale pane marker: an older session, an ended headless run
+  // that wrote the marker, or a resumed session in a new pane. No tmux call when the pane matches.
+  const repaired = Boolean(pane && record && event !== 'SessionEnd' && record.tmux?.pane !== pane);
+  if (repaired) {
+    record.tmux = { socket: String(env.TMUX).split(',')[0], pane };
+    changed = true;
+  }
   if (!changed || !record) return null;
   record.updated_at = nowIso();
   write(record);
   if (pane) {
     const label = linkLabel(record);
-    if (event === 'SessionStart') tmux(['set-option', '-p', '-t', pane, LINK_SESSION_OPTION, `${agent}:${sessionId}`]);
+    if (event === 'SessionStart' || repaired) tmux(['set-option', '-p', '-t', pane, LINK_SESSION_OPTION, `${agent}:${sessionId}`]);
     if (agent !== 'claude') return record;
     if (event === 'SessionEnd' && input.reason !== 'clear') {
       tmux(['set-option', '-pu', '-t', pane, LINK_LABEL_OPTION]);
-    } else if (label !== before || event === 'SessionStart') {
+    } else if (label !== before || event === 'SessionStart' || repaired) {
       tmux(label ? ['set-option', '-p', '-t', pane, LINK_LABEL_OPTION, label] : ['set-option', '-pu', '-t', pane, LINK_LABEL_OPTION]);
     }
   }

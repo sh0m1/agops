@@ -1056,10 +1056,7 @@ def backfill_markers(records: list[dict[str, Any]], runner: Runner | None = None
     socket = (tmux("display-message", "-p", "#{socket_path}", runner=runner) or "").strip()
     if not socket:
         return 0
-    fields = ("pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session")
-    output = tmux(
-        "list-panes", "-a", "-F", "\t".join(f"#{{{name}}}" for name in fields), runner=runner
-    )
+    output = tmux("list-panes", "-a", "-F", MARKER_FORMAT, runner=runner)
     changed = 0
     for line in (output or "").splitlines():
         parts = (line.split("\t") + [""] * 4)[:4]

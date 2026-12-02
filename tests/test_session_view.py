@@ -613,6 +613,9 @@ def test_enter_jumps_to_the_pane_and_removes_the_previews(
     assert {"enter:print()+accept", "J:print(jira)+accept", "D:print(cancel)+accept"} <= set(binds)
     assert f"j:down+transform:{skip_script('down')}" in binds  # past the group line
     assert "load:pos(1)" in binds  # no pane under the popup
+    # tab marks and moves like j and k, so it never stops on the group line
+    assert f"tab:toggle+down+transform:{skip_script('down')}" in binds
+    assert f"btab:toggle+up+transform:{skip_script('up')}" in binds
     assert not any(bind.startswith(("ctrl-j:", "ctrl-k:", "ctrl-n:", "ctrl-p:")) for bind in binds)
     assert plain(lines).splitlines()[0].startswith("%0\t0:1.1  claude")
     preview = fzf.previews[0]["%3"]

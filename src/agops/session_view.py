@@ -1320,6 +1320,8 @@ def vim_options(
     if marks_for is not None:
         # The last bind of a key wins in fzf, so these replace the plain ones above.
         binds.append("enter:clear-selection+print()+accept")
+        if skip:  # tab marks and moves like j and k, so it does not stop on the group line
+            binds += [f"tab:toggle+down{down}", f"btab:toggle+up{up}"]
         binds += [
             f"{key}:clear-selection+print({name})+accept"
             for key, name in actions.items()

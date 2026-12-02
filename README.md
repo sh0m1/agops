@@ -168,7 +168,7 @@ note, because there is no pane to jump to.
 | `J` | Open the Jira issue |
 | `n` | Open the plan note in Obsidian |
 | `L` | Link or clear plan, task, and Jira keys |
-| `tab` | Mark or unmark the row (panes and plans); the group line does not count |
+| `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `r` | Refresh Jira now |
 | `/` or `i` | Search |

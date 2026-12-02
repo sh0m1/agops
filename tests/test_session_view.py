@@ -16,6 +16,7 @@ from agops.config import config_path
 from agops.hub import Hub
 from agops.notes import NotesBridge
 from agops.session_view import (
+    MARKER_FORMAT,
     NOTIFY_MS,
     PANE_FORMAT,
     PICK_ACTIONS,
@@ -23,6 +24,8 @@ from agops.session_view import (
     Picker,
     PlanInfo,
     SessionView,
+    agent_panes,
+    backfill_markers,
     color_wanted,
     current_pane,
     detail_lines,
@@ -70,7 +73,9 @@ def _line(*fields: str) -> str:
 
 PANES = "\n".join(
     [
-        _line("%0", "0:1.1", "zsh", "2.1.332", "/w/a", "✳ Shared plan cooperation", CLAUDE, "", "", ""),
+        _line(
+            "%0", "0:1.1", "zsh", "2.1.332", "/w/a", "✳ Shared plan cooperation", CLAUDE, "", "", ""
+        ),
         _line(
             "%3",
             "0:2.1",
@@ -101,6 +106,8 @@ class FakeTmux:
         self.panes = panes
         self.labels = dict(labels or {})
         self.current = current
+        self.socket = "/tmp/tmux-1/default"
+        self.markers: dict[str, str] = {}
         self.calls: list[list[str]] = []
 
     def __call__(self, argv: list[str], **_: Any) -> subprocess.CompletedProcess:
@@ -110,16 +117,33 @@ class FakeTmux:
         if args[:2] == ["list-panes", "-a"]:
             if args[3] == PANE_FORMAT:
                 out = self.panes + "\n"
+            elif args[3] == MARKER_FORMAT:
+                out = "".join(
+                    "\t".join(
+                        [
+                            (fields := line.split(chr(9)))[0],
+                            self.markers.get(fields[0], fields[9]),
+                            fields[6],
+                            fields[8],
+                        ]
+                    )
+                    + "\n"
+                    for line in self.panes.splitlines()
+                )
             else:
                 out = "".join(
                     f"{line.split(chr(9))[0]}\t{self.labels.get(line.split(chr(9))[0], '')}\n"
                     for line in self.panes.splitlines()
                 )
+        elif args[:3] == ["display-message", "-p", "#{socket_path}"]:
+            out = self.socket + "\n"
         elif args[:3] == ["display-message", "-p", "#{pane_id}"]:
             out = self.current + "\n" if self.current else ""
         elif args[0] == "display-message" and args[1] == "-p":
             pane = args[3]
             out = "".join(line + "\n" for line in self.panes.splitlines() if line.startswith(pane))
+        elif args[0] == "set-option" and args[4] == "@agops_link_session":
+            self.markers[args[3]] = args[5]
         elif args[0] == "set-option":
             if args[1] == "-pu":
                 self.labels.pop(args[3], None)
@@ -202,6 +226,77 @@ def test_codex_prefix_falls_back_to_the_title_marker() -> None:
     pane = Pane("%9", "1:1.1", "w", "codex", "/", f"codex | x | {CODEX[:29]}...")
     assert pane.codex_prefix == CODEX[:29]
     assert Pane("%9", "1:1.1", "w", "codex", "/", "codex").codex_prefix is None
+
+
+def _marker_line(command: str, marker: str, claude: str = "", codex: str = "") -> str:
+    return _line("%7", "0:4.1", "w", command, "/w/d", "title", claude, "", codex, marker)
+
+
+def test_marker_alone_makes_an_agent_pane_and_joins_its_record() -> None:
+    claude, codex, shell = (
+        parse_panes(_marker_line("2.1.0", f"claude:{CLAUDE}"))[0],
+        parse_panes(_marker_line("codex", f"codex:{CODEX}"))[0],
+        parse_panes(_marker_line("2.1.0", f"codex:{CODEX}"))[0],
+    )
+    assert (claude.agent, claude.session) == ("claude", CLAUDE)
+    assert (codex.agent, codex.session) == ("codex", CODEX)
+    assert (shell.agent, shell.session) == ("codex", CODEX)
+    records = [new_link("claude", CLAUDE), new_link("codex", CODEX), new_link("codex", "x" * 40)]
+    assert match_record(claude, records)["session"] == CLAUDE
+    assert match_record(codex, records)["session"] == CODEX
+    assert match_record(claude, records[1:]) is None
+    assert agent_panes([claude, codex]) == [claude, codex]
+
+
+def test_claude_session_option_wins_over_a_different_marker() -> None:
+    other = "11111111-2222-3333-4444-555555555555"
+    pane = parse_panes(_marker_line("2.1.0", f"claude:{other}", claude=CLAUDE))[0]
+    assert (pane.agent, pane.session) == ("claude", CLAUDE)
+    mixed = parse_panes(_marker_line("codex", f"claude:{other}", codex=f"{CODEX[:29]}..."))[0]
+    assert (mixed.agent, mixed.session) == ("codex", CODEX[:29])
+
+
+def test_empty_or_malformed_marker_is_not_an_agent_pane() -> None:
+    for marker in ("", "claude:", ":abc", "gemini:abc", "claude", "plain text"):
+        pane = parse_panes(_marker_line("zsh", marker))[0]
+        assert pane.agent is None and pane.session is None, marker
+        assert agent_panes([pane]) == []
+
+
+def test_backfill_sets_the_marker_only_for_an_open_record_on_the_same_pane_and_socket() -> None:
+    def record(agent: str, session: str, pane: str, socket: str, **extra: Any) -> dict:
+        link = new_link(agent, session)
+        link["tmux"] = {"socket": socket, "pane": pane}
+        link.update(extra)
+        return link
+
+    here = "/tmp/tmux-1/default"
+    panes = "\n".join(
+        [
+            _marker_line("zsh", "").replace("%7", "%1"),
+            _marker_line("zsh", "").replace("%7", "%2"),
+            _marker_line("zsh", "").replace("%7", "%3"),
+            _marker_line("zsh", "").replace("%7", "%4"),
+            _marker_line("zsh", f"claude:{CLAUDE}").replace("%7", "%5"),
+            _marker_line("zsh", "", claude=CLAUDE).replace("%7", "%6"),
+        ]
+    )
+    older = record("claude", "old", "%1", here, updated_at="2026-11-01T00:00:00Z")
+    newer = record("codex", CODEX, "%1", here, updated_at="2026-11-02T00:00:00Z")
+    records = [
+        older,
+        newer,
+        record("claude", "ended", "%2", here, ended_at="2026-11-03T00:00:00Z"),
+        record("claude", "other-socket", "%3", "/tmp/tmux-2/default"),
+        record("claude", "other-pane", "%99", here),
+        record("claude", "marked", "%5", here),
+        record("claude", "tracked", "%6", here),
+        new_link("claude", "no-tmux"),
+    ]
+    fake = FakeTmux(panes)
+    assert backfill_markers(records, fake) == 1
+    assert fake.markers == {"%1": f"codex:{CODEX}"}
+    assert backfill_markers(records[:0], fake) == 0
 
 
 # Link store

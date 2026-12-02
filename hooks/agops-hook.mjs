@@ -470,6 +470,23 @@ function tmuxRun(args) {
   }
 }
 
+// Print and SDK mode (`claude -p`) set an entrypoint other than `cli`; interactive Claude Code sets `cli`.
+export function isHeadless(env) {
+  const entrypoint = env?.CLAUDE_CODE_ENTRYPOINT;
+  return typeof entrypoint === 'string' && entrypoint !== '' && entrypoint !== 'cli';
+}
+
+// The tmux pane id when this session owns its pane, else null. A headless Claude child or a
+// `codex exec` worker inherits TMUX_PANE from the agent that started it and must not claim it.
+function ownedPane(agent, env, tmux) {
+  if (!env.TMUX || !env.TMUX_PANE) return null;
+  if (agent === 'claude') return isHeadless(env) ? null : env.TMUX_PANE;
+  if (agent === 'codex') {
+    return tmux(['display-message', '-p', '-t', env.TMUX_PANE, '#{pane_current_command}']) === 'codex' ? env.TMUX_PANE : null;
+  }
+  return null;
+}
+
 // Update the link record from one hook event. Returns the record when it changed.
 export function captureLink(input, event, cwd, dependencies = {}) {
   const sessionId = input?.session_id;
@@ -482,8 +499,10 @@ export function captureLink(input, event, cwd, dependencies = {}) {
   const planIds = dependencies.planIds || hubPlanIds;
   const jiraProjects = dependencies.jiraProjects || configuredJiraProjects;
   const env = dependencies.env || process.env;
-  // Only Claude panes get labels from the hook; `agops sessions labels` covers Codex.
-  const pane = agent === 'claude' && env.TMUX && env.TMUX_PANE ? env.TMUX_PANE : null;
+  // A session that owns its pane (interactive Claude, or Codex running as the pane command) gets
+  // the pane marker and stores record.tmux. Only Claude panes get labels from the hook;
+  // `agops sessions labels` covers Codex. A headless child leaves the pane alone.
+  const pane = ownedPane(agent, env, tmux);
 
   const existing = read(agent, sessionId);
   let record = existing ? structuredClone(existing) : null;
@@ -508,7 +527,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
     record.cwd = cwd;
     record.ended_at = null;
     if (dependencies.project !== undefined) record.project = dependencies.project;
-    if (env.TMUX && env.TMUX_PANE) record.tmux = { socket: String(env.TMUX).split(',')[0], pane: env.TMUX_PANE };
+    if (pane) record.tmux = { socket: String(env.TMUX).split(',')[0], pane };
     // After /clear the same pane starts a new session: keep its plan, task and Jira keys.
     if (input.source === 'clear' && pane && !existing) {
       const [previousAgent, previousSession] = tmux(['show-options', '-pqv', '-t', pane, LINK_SESSION_OPTION]).split(':');
@@ -575,6 +594,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
   if (pane) {
     const label = linkLabel(record);
     if (event === 'SessionStart') tmux(['set-option', '-p', '-t', pane, LINK_SESSION_OPTION, `${agent}:${sessionId}`]);
+    if (agent !== 'claude') return record;
     if (event === 'SessionEnd' && input.reason !== 'clear') {
       tmux(['set-option', '-pu', '-t', pane, LINK_LABEL_OPTION]);
     } else if (label !== before || event === 'SessionStart') {

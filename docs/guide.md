@@ -614,8 +614,9 @@ picker finds panes by it; `tmux-agent-status` is optional. `agops setup` does no
 `~/.tmux.conf`, so add the binding yourself: bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
 "agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
 `enter` jumps to the pane, `l` or `o` goes into the details of the pane, `J` opens the Jira issue,
-`n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `D` cancels the
-plan of the row (after a confirm list that starts on `keep`: press `j`, then `enter`), and `r`
+`n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `tab` marks or
+unmarks a row, `D` cancels the plans of the marked rows (or the row under the cursor when none is
+marked; after a confirm list that starts on `keep`: press `j`, then `enter`), and `r`
 refreshes Jira. The result of an action shows above the next list and, for 3 seconds, in the
 tmux status line. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
 `ctrl-d`/`ctrl-u` and `ctrl-e`/`ctrl-y` scroll the colored preview. `NO_COLOR` turns color off.
@@ -625,7 +626,9 @@ target), or on `sessions pick --pane P`. Below the panes, the group "Plans witho
 lists each open plan that no pane shows; `j`/`k` skip the group line, and the preview of a plan
 row shows its tasks. `D` cancels a plan, not deletes it: the cancel ends the live claims of the
 plan in the same event (as `plan cancel --release-claims`), and it is refused under
-`AGOPS_AGENT_SESSION`. When the link of a pane names a cancelled plan, the pane drops that plan and
+`AGOPS_AGENT_SESSION`. With marks, one confirm list covers all plans (`cancel N plans`); rows
+without a plan are skipped and named, and one failed cancel does not stop the others. `enter` and
+the other keys act on the row under the cursor only. When the link of a pane names a cancelled plan, the pane drops that plan and
 keeps its pages, Artifacts, and Jira keys.
 
 In the details, the right side keeps the lines of the preview and gets a cursor. The cursor stops

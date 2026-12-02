@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -151,11 +152,43 @@ class State:
                 plan.completed_at = occurred_at
 
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def load_yaml(text: str) -> Any:
+    """Like yaml.safe_load, but use the C parser when it is available."""
+    return yaml.load(text, Loader=_YAML_LOADER)  # noqa: S506 - safe loader
+
+
+_STATE_CACHE: dict[str, tuple[tuple[Any, ...], State]] = {}
+_PLAN_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+
+
+def _events_signature(events_root: Path) -> tuple[Any, ...]:
+    paths = sorted(events_root.rglob("*.json"))
+    if not paths:
+        return (0,)
+    last = paths[-1].stat()
+    return (len(paths), str(paths[-1]), last.st_mtime_ns, last.st_size)
+
+
 def load_state(root: Path) -> State:
-    state = State()
+    """Replay all events. Cached per process; callers get an independent copy."""
     events_root = root / "memory" / "events"
     if not events_root.exists():
-        return state
+        return State()
+    key = str(events_root.resolve())
+    signature = _events_signature(events_root)
+    cached = _STATE_CACHE.get(key)
+    if cached is not None and cached[0] == signature:
+        return copy.deepcopy(cached[1])
+    state = _replay_events(events_root)
+    _STATE_CACHE[key] = (signature, state)
+    return copy.deepcopy(state)
+
+
+def _replay_events(events_root: Path) -> State:
+    state = State()
     for path in sorted(events_root.rglob("*.json")):
         try:
             event = json.loads(path.read_text(encoding="utf-8"))
@@ -176,10 +209,15 @@ def load_plan(root: Path, plan_id: str, revision: int | None = None) -> dict[str
         path = revisions / f"{revision:04d}.yaml"
     if not path.exists():
         raise ValueError(f"Unknown plan revision: {plan_id}@{revision}")
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"Invalid plan revision: {path}")
-    return data
+    stat = path.stat()
+    key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+    cached = _PLAN_CACHE.get(key)
+    if cached is None:
+        data = load_yaml(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Invalid plan revision: {path}")
+        _PLAN_CACHE[key] = cached = data
+    return copy.deepcopy(cached)
 
 
 def validate_plan(plan: dict[str, Any], policy: TierPolicy | None = None) -> None:

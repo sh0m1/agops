@@ -38,6 +38,7 @@ from .state import (
     TaskState,
     load_plan,
     load_state,
+    load_yaml,
     parse_time,
     utc_now,
     validate_plan,
@@ -1066,7 +1067,7 @@ def _split_frontmatter(text: str) -> tuple[dict[str, Any], str]:
     if not match:
         return {}, text.strip()
     try:
-        loaded = yaml.safe_load(match.group(1))
+        loaded = load_yaml(match.group(1))
     except yaml.YAMLError:
         return {}, text[match.end() :].strip()
     metadata = loaded if isinstance(loaded, dict) else {}
@@ -1363,7 +1364,7 @@ def _load_settings(target: Path, create: bool = True) -> tuple[dict[str, Any], l
             _atomic_write(path, NOTES_SETTINGS)
         return settings, []
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = load_yaml(path.read_text(encoding="utf-8")) or {}
     except yaml.YAMLError as exc:
         return settings, [f"{SETTINGS_FILE}: {exc}"]
     if not isinstance(data, dict):
@@ -2073,7 +2074,7 @@ class NotesBridge:
             raise ValueError(f"Missing frontmatter in {path}")
         frontmatter: dict[str, Any] = {}
         try:
-            loaded = yaml.safe_load(match.group(1)) or {}
+            loaded = load_yaml(match.group(1)) or {}
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid frontmatter in {path}: {exc}") from exc
         if not isinstance(loaded, dict):
@@ -2129,7 +2130,7 @@ class NotesBridge:
         else:
             return None
         try:
-            data = yaml.safe_load(raw)
+            data = load_yaml(raw)
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid YAML in {source}: {exc}") from exc
         if not isinstance(data, dict):
@@ -3148,7 +3149,7 @@ class NotesBridge:
         projects: list[dict[str, Any]] = []
         for path in sorted(root.glob("*.yaml")):
             try:
-                definition = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                definition = load_yaml(path.read_text(encoding="utf-8")) or {}
             except yaml.YAMLError:
                 continue
             if not isinstance(definition, dict):

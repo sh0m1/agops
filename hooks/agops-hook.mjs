@@ -476,15 +476,21 @@ export function isHeadless(env) {
   return typeof entrypoint === 'string' && entrypoint !== '' && entrypoint !== 'cli';
 }
 
-// The tmux pane id when this session owns its pane, else null. A headless Claude child or a
-// `codex exec` worker inherits TMUX_PANE from the agent that started it and must not claim it.
+// `pane`: the tmux pane id when this session owns its pane, else null. A headless Claude child or
+// a `codex exec` worker inherits TMUX_PANE from the agent that started it and must not claim it.
+// `candidate`: Codex can block the tmux socket in its sandbox, so the hook cannot ask tmux. The
+// pane id from the environment then goes into the record only, and no pane option is written:
+// `agops sessions` checks it against the pane command before it marks the pane.
 function ownedPane(agent, env, tmux) {
-  if (!env.TMUX || !env.TMUX_PANE) return null;
-  if (agent === 'claude') return isHeadless(env) ? null : env.TMUX_PANE;
+  const none = { pane: null, candidate: null };
+  if (!env.TMUX || !env.TMUX_PANE) return none;
+  if (agent === 'claude') return isHeadless(env) ? none : { pane: env.TMUX_PANE, candidate: null };
   if (agent === 'codex') {
-    return tmux(['display-message', '-p', '-t', env.TMUX_PANE, '#{pane_current_command}']) === 'codex' ? env.TMUX_PANE : null;
+    const command = tmux(['display-message', '-p', '-t', env.TMUX_PANE, '#{pane_current_command}']);
+    if (command === 'codex') return { pane: env.TMUX_PANE, candidate: null };
+    return command === '' ? { pane: null, candidate: env.TMUX_PANE } : none;
   }
-  return null;
+  return none;
 }
 
 // Update the link record from one hook event. Returns the record when it changed.
@@ -502,7 +508,8 @@ export function captureLink(input, event, cwd, dependencies = {}) {
   // A session that owns its pane (interactive Claude, or Codex running as the pane command) gets
   // the pane marker and stores record.tmux. Only Claude panes get labels from the hook;
   // `agops sessions labels` covers Codex. A headless child leaves the pane alone.
-  const pane = ownedPane(agent, env, tmux);
+  const { pane, candidate } = ownedPane(agent, env, tmux);
+  const where = pane || candidate; // the pane for record.tmux; only `pane` gets tmux options
 
   const existing = read(agent, sessionId);
   let record = existing ? structuredClone(existing) : null;
@@ -527,7 +534,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
     record.cwd = cwd;
     record.ended_at = null;
     if (dependencies.project !== undefined) record.project = dependencies.project;
-    if (pane) record.tmux = { socket: String(env.TMUX).split(',')[0], pane };
+    if (where) record.tmux = { socket: String(env.TMUX).split(',')[0], pane: where };
     // After /clear the same pane starts a new session: keep its plan, task and Jira keys.
     if (input.source === 'clear' && pane && !existing) {
       const [previousAgent, previousSession] = tmux(['show-options', '-pqv', '-t', pane, LINK_SESSION_OPTION]).split(':');
@@ -547,7 +554,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
     const keys = jiraKeys(input.prompt, jiraProjects());
     if (keys.length) addJiraKeys(ensure(), keys, 'prompt');
     // An old session, started before the hook existed, shows up after its next prompt.
-    if (pane && record?.tmux?.pane !== pane) ensure();
+    if (where && record?.tmux?.pane !== where) ensure();
   } else if (event === 'PostToolUse') {
     const tool = String(input.tool_name || '');
     const toolInput = input.tool_input || {};
@@ -592,9 +599,10 @@ export function captureLink(input, event, cwd, dependencies = {}) {
 
   // Any event repairs a missing or stale pane marker: an older session, an ended headless run
   // that wrote the marker, or a resumed session in a new pane. No tmux call when the pane matches.
-  const repaired = Boolean(pane && record && event !== 'SessionEnd' && record.tmux?.pane !== pane);
-  if (repaired) {
-    record.tmux = { socket: String(env.TMUX).split(',')[0], pane };
+  const stale = Boolean(where && record && event !== 'SessionEnd' && record.tmux?.pane !== where);
+  const repaired = stale && Boolean(pane);
+  if (stale) {
+    record.tmux = { socket: String(env.TMUX).split(',')[0], pane: where };
     changed = true;
   }
   if (!changed || !record) return null;

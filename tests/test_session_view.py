@@ -126,6 +126,7 @@ class FakeTmux:
                             self.markers.get(fields[0], fields[9]),
                             fields[6],
                             fields[8],
+                            fields[3],
                         ]
                     )
                     + "\n"
@@ -274,12 +275,15 @@ def test_backfill_sets_the_marker_only_for_an_open_record_on_the_same_pane_and_s
     here = "/tmp/tmux-1/default"
     panes = "\n".join(
         [
-            _marker_line("zsh", "").replace("%7", "%1"),
+            _marker_line("codex", "").replace("%7", "%1"),
             _marker_line("zsh", "").replace("%7", "%2"),
             _marker_line("zsh", "").replace("%7", "%3"),
             _marker_line("zsh", "").replace("%7", "%4"),
             _marker_line("zsh", f"claude:{CLAUDE}").replace("%7", "%5"),
             _marker_line("zsh", "", claude=CLAUDE).replace("%7", "%6"),
+            _marker_line("zsh", "").replace("%7", "%8"),
+            _marker_line("codex", "codex:ended-session").replace("%7", "%9"),
+            _marker_line("codex", "").replace("%7", "%10"),
         ]
     )
     older = record("claude", "old", "%1", here, updated_at="2026-11-01T00:00:00Z")
@@ -293,10 +297,21 @@ def test_backfill_sets_the_marker_only_for_an_open_record_on_the_same_pane_and_s
         record("claude", "marked", "%5", here),
         record("claude", "tracked", "%6", here),
         new_link("claude", "no-tmux"),
+        # A Codex record counts only on a pane that runs codex: the Codex hook cannot always
+        # ask tmux, so a `codex exec` worker under another agent can name that agent's pane.
+        record("claude", "shell", "%8", here, updated_at="2026-11-01T00:00:00Z"),
+        record("codex", "worker", "%8", here, updated_at="2026-11-02T00:00:00Z"),
+        record("codex", "resumed", "%9", here),  # replaces the marker of an ended Codex session
+        record("claude", "wrong-agent", "%10", here),  # a Claude record never marks a Codex pane
     ]
     fake = FakeTmux(panes)
-    assert backfill_markers(records, fake) == 1
-    assert fake.markers == {"%1": f"codex:{CODEX}"}
+    assert backfill_markers(records, fake) == 3
+    assert fake.markers == {
+        "%1": f"codex:{CODEX}",
+        "%8": "claude:shell",
+        "%9": "codex:resumed",
+    }
+    assert backfill_markers(records, fake) == 0  # nothing left to change
     assert backfill_markers(records[:0], fake) == 0
 
 

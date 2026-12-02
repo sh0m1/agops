@@ -132,8 +132,9 @@ and Artifacts. The hook (see above) captures the data per agent session. It also
 pane with the tmux pane option `@agops_link_session` (`claude:<id>` or `codex:<id>`), and the picker
 finds panes by that marker. `tmux-agent-status` is optional: its `@claude_session` and
 `@codex_session` options are used when present. A headless child session (such as `claude -p`)
-does not take over the pane of its parent. `agops sessions labels` also sets the marker on a pane
-that has none, when an open link record names that pane.
+does not take over the pane of its parent. Codex can block the tmux socket in its sandbox. The
+hook then stores the pane in the link record only, and `agops sessions` sets the marker when that
+pane runs `codex`. A session that started before the hook gets its marker at its next prompt.
 
 | Command | Use |
 |---|---|

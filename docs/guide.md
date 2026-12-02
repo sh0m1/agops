@@ -623,7 +623,7 @@ tmux status line. `/` or `i` starts a search; `esc` goes back one step (search, 
 
 The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no
 target), or on `sessions pick --pane P`. Below the panes, the group "Plans without a live pane"
-lists each open plan that no pane shows; `j`/`k` skip the group line, and the preview of a plan
+lists each open plan that no pane shows, by last activity, newest first, with the date; `j`/`k` skip the group line, and the preview of a plan
 row shows its tasks. `D` cancels a plan, not deletes it: the cancel ends the live claims of the
 plan in the same event (as `plan cancel --release-claims`), and it is refused under
 `AGOPS_AGENT_SESSION`. With marks, one confirm list covers all plans (`cancel N plans`); rows

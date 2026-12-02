@@ -156,7 +156,7 @@ second `esc` clears the filter, and a third `esc` (or `q`) closes the picker.
 
 The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
 is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
-pane" lists each open plan that no pane shows, active plans first. `j` and `k` skip the group line.
+pane" lists each open plan that no pane shows, by last activity, newest first, with the date. `j` and `k` skip the group line.
 The preview of a plan row shows its tasks with their status. On a plan row, `enter` opens the plan
 note, because there is no pane to jump to.
 

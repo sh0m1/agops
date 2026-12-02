@@ -36,6 +36,7 @@ from agops.session_view import (
     guess_from_title,
     label_for,
     link_session,
+    local_time,
     match_record,
     parse_panes,
     plan_entry,
@@ -895,7 +896,7 @@ def test_cli_pick_dry_run(hub: Hub, pick_env: list[list[str]]) -> None:
     out = cli.dispatch(args)
     assert out.startswith("0:1.1  claude")
     # No pane shows the draft plan, so it is in the group below the panes.
-    assert "\nPlans without a live pane\ndraft  plan    Shared plan " in out
+    assert re.search(r"\nPlans without a live pane\ndraft  \d{4}-\d\d-\d\d  Shared plan ", out)
     assert "2 panes, 1 plan without a pane, 3 previews, " in out
 
 
@@ -1024,9 +1025,9 @@ def test_plans_without_a_pane_follow_a_group_line_that_j_and_k_skip(
     rows = plain(lines).splitlines()
     assert [row.split("\t", 1)[0] for row in rows] == [
         "%0", "%3", "s:down:up", "plan-second-plan", "plan-shared-plan",
-    ]  # active plans first, then drafts  # fmt: skip
+    ]  # the newest activity first  # fmt: skip
     assert rows[2].endswith("\tPlans without a live pane")
-    assert rows[3].split("\t", 1)[1].startswith("active  plan    Second plan")
+    assert re.match(r"active  \d{4}-\d\d-\d\d  Second plan", rows[3].split("\t", 1)[1])
     assert rows[3].endswith("  second-plan") and rows[4].endswith("  shared-plan")
     assert f"k:up+transform:{skip_script('up')}" in _binds(argv)
     assert argv[argv.index("--preview") + 1].endswith(".txt 2>/dev/null")
@@ -1159,6 +1160,56 @@ def test_plan_entry_details_have_tasks_and_no_cwd_row() -> None:
         ("note", "plan-a"), ("note", "plan-a/t1"), ("note", "plan-a/t2"),
     ]  # fmt: skip
     assert "status   [claimed by codex]" in items[2].full
+
+
+def _dated_plan(plan_id: str, status: str, last: str | None, created: str | None) -> PlanInfo:
+    return PlanInfo(
+        plan_id, plan_id.title(), status, frozenset(), {}, frozenset(),
+        last_activity=last, created=created,
+    )  # fmt: skip
+
+
+def test_plans_without_a_pane_sort_by_last_activity_and_show_the_date(hub: Hub) -> None:
+    view = SessionView(hub, runner=FakeTmux())
+    view._plans = {
+        info.id: info
+        for info in (
+            _dated_plan("p-old-active", "active", "2026-01-05T10:00:00+00:00", None),
+            _dated_plan("p-new-draft", "draft", "2026-03-05T10:00:00+00:00", None),
+            _dated_plan("p-created", "active", None, "2026-02-05T10:00:00+00:00"),
+            _dated_plan("p-none-b", "active", None, None),
+            _dated_plan("p-none-a", "draft", None, None),
+            _dated_plan("p-tie-b", "draft", "2025-12-05T10:00:00+00:00", None),
+            _dated_plan("p-tie-a", "active", "2025-12-05T10:00:00+00:00", None),
+            _dated_plan("p-done", "completed", "2026-09-05T10:00:00+00:00", None),
+        )
+    }
+    entries = view.plan_entries([])
+    assert [entry["plan"] for entry in entries] == [
+        "p-new-draft", "p-created", "p-old-active", "p-tie-a", "p-tie-b", "p-none-a", "p-none-b",
+    ]  # status does not count; ties by id; no time last  # fmt: skip
+    assert entries[0]["last_activity"] == "2026-03-05T10:00:00+00:00"
+
+    picker = Picker(hub, runner=FakeTmux())
+    pane = {**entries[0], "kind": "pane", "agent": "claude", "pane": "%1"}
+    picker.entries = [pane]
+    picker.rows = [pane, None, *entries]
+    rows = [plain(line).split("\t", 1)[1] for line in picker.lines()]
+    assert "claude" in rows[0]
+    dates = [row.split()[1] for row in rows[2:]]
+    day = lambda value: local_time(value).strftime("%Y-%m-%d")  # noqa: E731
+    assert dates[:4] == [
+        day("2026-03-05T10:00:00+00:00"), day("2026-02-05T10:00:00+00:00"),
+        day("2026-01-05T10:00:00+00:00"), day("2025-12-05T10:00:00+00:00"),
+    ]  # fmt: skip
+    assert dates[5:] == ["-", "-"] and "plan " not in rows[2]
+    text = plain(render(entries[1]))
+    assert f"Created: {local_time('2026-02-05T10:00:00+00:00'):%Y-%m-%d}" in text
+    assert "Last activity" not in text
+    text = plain(render(entries[0]))
+    stamp = local_time("2026-03-05T10:00:00+00:00")
+    assert f"Last activity: {stamp:%Y-%m-%d %H:%M}" in text and "Created" not in text
+    assert "Last activity" not in plain(render(entries[-1]))
 
 
 # Cancel several plans with tab marks

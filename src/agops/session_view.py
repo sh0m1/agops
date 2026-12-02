@@ -1,7 +1,9 @@
 """Join the live tmux agent panes with their link records, the hub, plan docs and todos.
 
-A pane belongs to an agent session when `tmux-agent-status` marked it: Claude Code panes
-carry the session id in `@claude_session`; Codex panes carry the first 29 characters of the
+A pane belongs to an agent session when it carries a marker. The agops hook marks each
+agent pane with `@agops_link_session` (`claude:<session id>` or `codex:<session id>`).
+`tmux-agent-status` options are used when present and are optional: Claude Code panes carry
+the session id in `@claude_session`; Codex panes carry the first 29 characters of the
 session id in `@codex_session` and at the end of the pane title. The link record of that
 session (see `sessions.py`) gives the plan, task, pages, Artifacts and Jira keys. A pane
 with no linked plan gets a guess from its title or its cwd project; a guess is marked and
@@ -64,7 +66,9 @@ PANE_FIELDS = (
     "claude_session",
     "claude_title",
     "codex_session",
+    "link_session",
 )
+LINK_SESSION_OPTION = "@agops_link_session"
 PANE_FORMAT = "\t".join(
     (
         "#{pane_id}",
@@ -76,11 +80,11 @@ PANE_FORMAT = "\t".join(
         "#{@claude_session}",
         "#{@claude_title}",
         "#{@codex_session}",
+        f"#{{{LINK_SESSION_OPTION}}}",
     )
 )
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
 LABEL_OPTION = "@agops_link"
-LINK_SESSION_OPTION = "@agops_link_session"
 OPEN_STATUSES = frozenset({"active", "draft"})
 GUESS_MIN_SHARED = 2
 STOPWORDS = frozenset(
@@ -126,6 +130,13 @@ class Pane:
     claude_session: str = ""
     claude_title: str = ""
     codex_session: str = ""
+    link_session: str = ""
+
+    @property
+    def marker(self) -> tuple[str, str] | None:
+        """The agops hook marker as (agent, session id); anything malformed is no marker."""
+        agent, _, session = self.link_session.partition(":")
+        return (agent, session) if agent in {"claude", "codex"} and session else None
 
     @property
     def agent(self) -> str | None:
@@ -133,7 +144,7 @@ class Pane:
             return "claude"
         if self.command == "codex" or self.codex_session:
             return "codex"
-        return None
+        return self.marker[0] if self.marker else None
 
     @property
     def codex_prefix(self) -> str | None:
@@ -145,7 +156,11 @@ class Pane:
 
     @property
     def session(self) -> str | None:
-        return self.claude_session or self.codex_prefix
+        found = self.claude_session or self.codex_prefix
+        if found:
+            return found
+        marker = self.marker
+        return marker[1] if marker and marker[0] == self.agent else None
 
     @property
     def name(self) -> str:
@@ -236,10 +251,11 @@ def match_record(pane: Pane, records: list[dict[str, Any]]) -> dict[str, Any] | 
         found = [
             record
             for record in records
-            if record["agent"] == "claude" and record["session"] == pane.claude_session
+            if record["agent"] == "claude" and record["session"] == pane.session
         ]
         return found[0] if found else None
-    prefix = pane.codex_prefix
+    marker = pane.marker
+    prefix = pane.codex_prefix or (marker[1] if marker and marker[0] == "codex" else None)
     if pane.agent != "codex" or not prefix:
         return None
     found = [

@@ -70,7 +70,7 @@ def _line(*fields: str) -> str:
 
 PANES = "\n".join(
     [
-        _line("%0", "0:1.1", "zsh", "2.1.332", "/w/a", "✳ Shared plan cooperation", CLAUDE, "", ""),
+        _line("%0", "0:1.1", "zsh", "2.1.332", "/w/a", "✳ Shared plan cooperation", CLAUDE, "", "", ""),
         _line(
             "%3",
             "0:2.1",
@@ -81,8 +81,9 @@ PANES = "\n".join(
             "",
             "",
             f"{CODEX[:29]}...",
+            "",
         ),
-        _line("%4", "0:3.1", "zsh", "zsh", "/w/c", "host.local", "", "", ""),
+        _line("%4", "0:3.1", "zsh", "zsh", "/w/c", "host.local", "", "", "", ""),
     ]
 )
 

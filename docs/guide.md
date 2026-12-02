@@ -613,7 +613,9 @@ keys, pages, and Artifacts. Bind `prefix a` to `display-popup -E -w 90% -h 85% -
 "agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
 `enter` jumps to the pane, `l` or `o` goes into the details of the pane, `J` opens the Jira issue,
 `n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `D` cancels the
-plan of the row (after a confirm list that starts on `keep`), and `r` refreshes Jira. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
+plan of the row (after a confirm list that starts on `keep`: press `j`, then `enter`), and `r`
+refreshes Jira. The result of an action shows above the next list and, for 3 seconds, in the
+tmux status line. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
 `ctrl-d`/`ctrl-u` and `ctrl-e`/`ctrl-y` scroll the colored preview. `NO_COLOR` turns color off.
 
 The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no

@@ -16,6 +16,7 @@ from agops.config import config_path
 from agops.hub import Hub
 from agops.notes import NotesBridge
 from agops.session_view import (
+    NOTIFY_MS,
     PANE_FORMAT,
     PICK_ACTIONS,
     Pane,
@@ -419,6 +420,14 @@ def plain(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;]*m", "", text)
 
 
+NOTIFY = ["tmux", "display-message", "-d", str(NOTIFY_MS)]  # a message in the status line
+
+
+def _said(tmux: FakeTmux, message: str) -> bool:
+    """True when the picker showed the message in the tmux status line."""
+    return [*NOTIFY, message] in tmux.calls
+
+
 class FakeFzf:
     """Answers each fzf call in turn and keeps the argv, the input and the preview files."""
 
@@ -617,8 +626,11 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     assert len(fzf.calls) == 6  # q closed the popup, not only the details
     assert copied == ["/w/p.html", "PLATFORM-7\nhttps://claude.ai/code/artifact/abc", "/w/b"]
     assert ["tmux", "set-buffer", "-w", "--", "/w/p.html"] in tmux.calls
-    assert ["tmux", "display-message", "Copied /w/p.html"] in tmux.calls
-    assert ["tmux", "display-message", "Copied 2 rows"] in tmux.calls
+    assert _said(tmux, "Copied /w/p.html")
+    assert _said(tmux, "Copied 2 rows")
+    # the details show the message above the rows of the next list
+    argv = fzf.calls[2][0]
+    assert plain(argv[argv.index("--header") + 1]) == "Copied /w/p.html"
     assert "load:pos(6)" in _binds(fzf.calls[4][0]) and "load:pos(6)" in _binds(fzf.calls[5][0])
     assert not any(call[1] == "switch-client" for call in tmux.calls)
 
@@ -734,7 +746,7 @@ def test_r_refreshes_jira_now_and_redraws_the_previews(
     fzf = FakeFzf((0, "refresh\n%3\tx\n"), (130, ""))
     tmux = FakeTmux()
     Picker(hub, runner=tmux, fzf_runner=fzf).run()
-    assert ["tmux", "display-message", "Refreshing Jira..."] in tmux.calls
+    assert _said(tmux, "Refreshing Jira...")
     assert [call[4] for call in acli.calls] == ["PLATFORM-7"]
     assert "refreshing" in plain(fzf.previews[0]["%3"])
     assert "PLATFORM-7    Open  Rotate the build cache keys" in plain(fzf.previews[1]["%3"])
@@ -931,7 +943,7 @@ def test_plans_without_a_pane_follow_a_group_line_that_j_and_k_skip(
     assert [call[1] for call in opener.calls] == [
         "obsidian://open?vault=Vault&file=agops%2Fplans%2Factive%2Fshared-plan"
     ]
-    assert ["tmux", "display-message", "A link needs a pane: select a pane row"] in tmux.calls
+    assert _said(tmux, "A link needs a pane: select a pane row")
     assert not any(call[1] == "switch-client" for call in tmux.calls)
     assert "load:pos(5)" in _binds(fzf.calls[1][0])  # enter on a plan row keeps the list
     assert all("plan-" not in label for label in tmux.labels)  # labels only on panes
@@ -968,21 +980,31 @@ def test_shift_d_confirms_then_cancels_the_plan_and_ends_its_live_claims(
     assert lines.splitlines() == ["keep\tkeep the plan", "cancel\tcancel plan shared-plan"]
     header = argv[argv.index("--header") + 1].splitlines()
     assert header[0] == "Cancel plan shared-plan: Shared plan?"
-    assert header[-1] == "Live claims end: first (codex)"
+    assert header[-2] == "Live claims end: first (codex)"
+    assert header[-1].startswith("To cancel, press j, then enter.")
     assert "load:pos(1)" in _binds(argv) and "q:abort" in _binds(argv)
     assert "--preview" not in argv and len(fzf.calls) == 7
+    # keep and esc say so: in the tmux status line and in the header of the next list
+    assert tmux.calls.count([*NOTIFY, "Kept plan shared-plan"]) == 2
+    assert "--header" not in fzf.calls[0][0]
+    for index in (2, 4):
+        argv = fzf.calls[index][0]
+        assert plain(argv[argv.index("--header") + 1]) == "Kept plan shared-plan"
+    argv = fzf.calls[6][0]
+    assert plain(argv[argv.index("--header") + 1]) == "Cancelled plan shared-plan"
     plan = load_state(hub.root).plans["shared-plan"]
     assert plan.cancelled
     first = plan.tasks["first"]
     assert (first.status, first.owner, first.lease_until) == ("ready", None, None)
-    assert ["tmux", "display-message", "Cancelled plan shared-plan"] in tmux.calls
+    assert _said(tmux, "Cancelled plan shared-plan")
     # The pane drops the cancelled plan; its pages, Artifacts and Jira keys stay.
     argv, lines = fzf.calls[6]
     assert "load:pos(2)" in _binds(argv)
     assert plain(lines).splitlines()[1].endswith("  -")
     assert "Plans without a live pane" not in lines
     preview = plain(fzf.previews[-1]["%3"])
-    assert "(none; link one with L" in preview
+    assert "(none; shared-plan was cancelled; link a plan with L)" in preview
+    assert "Pages (this session; plan cancelled)" in preview
     assert "PLATFORM-7" in preview and "/w/p.html" not in preview and "Design" in preview
     assert tmux.labels.get("%3") is None
 
@@ -1005,7 +1027,7 @@ def test_shift_d_names_a_guess_and_refuses_without_a_plan_or_in_an_agent_session
     assert header[0] == "Cancel plan cooperation: Shared cooperation?"
     assert header[1] == "This pane does not link the plan: it is a guess from the title."
     assert not header[-1].startswith("Live claims")
-    assert ["tmux", "display-message", "No plan for this pane; nothing to cancel"] in tmux.calls
+    assert _said(tmux, "No plan for this pane; nothing to cancel")
     assert "load:pos(2)" in _binds(fzf.calls[3][0])
     # D was on row 4; after the cancel, the plan row and its group line are gone.
     assert "load:pos(2)" in _binds(fzf.calls[5][0])
@@ -1019,7 +1041,7 @@ def test_shift_d_names_a_guess_and_refuses_without_a_plan_or_in_an_agent_session
     Picker(hub, runner=tmux, fzf_runner=fzf).run()
     assert len(fzf.calls) == 2
     message = "Plan cancellation is unavailable inside an agent session"
-    assert ["tmux", "display-message", message] in tmux.calls
+    assert _said(tmux, message)
 
 
 def test_plan_entry_details_have_tasks_and_no_cwd_row() -> None:

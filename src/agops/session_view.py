@@ -403,11 +403,14 @@ class SessionView:
             "pages": (record or {}).get("pages") or [],
             "artifacts": (record or {}).get("artifacts") or [],
             "jira": (record or {}).get("jira") or [],
+            "cancelled_plan": None,
         }
         linked = self.plans.get(str((record or {}).get("plan") or ""))
         if record and record.get("plan") and not (linked and linked.status == "cancelled"):
             entry.update(plan=record["plan"], task=record.get("task"), source=record["source"])
         else:  # no plan, or a cancelled one: the pages, Artifacts and Jira keys stay
+            if record and record.get("plan"):
+                entry["cancelled_plan"] = record["plan"]
             guessed = guess_from_title(pane.name, self.plans)
             source = "title"
             if guessed is None:
@@ -711,6 +714,7 @@ def detail_rows(
 
     rows: list[Row] = []
     plan = entry.get("plan")
+    cancelled = entry.get("cancelled_plan")  # the pages and Artifacts below came from it
     note_hint = hint("enter opens the plan note in the vault; y copies the id")
     if plan:
         line = label("plan") + paint("plan", plan)
@@ -739,14 +743,15 @@ def detail_rows(
                 rows.append((" " * 9 + paint("sub", title), None))
         if shown_source:
             rows.append((label("source") + paint("muted", entry["source"]), None))
+        if cancelled:
+            rows.append((" " * 9 + paint("muted", f"{cancelled} was cancelled"), None))
     else:
-        rows.append(
-            (
-                label("plan")
-                + paint("muted", "(none; link one with L or `agops sessions link <plan>`)"),
-                None,
-            )
+        none = (
+            f"(none; {cancelled} was cancelled; link a plan with L)"
+            if cancelled
+            else "(none; link one with L or `agops sessions link <plan>`)"
         )
+        rows.append((label("plan") + paint("muted", none), None))
     if entry.get("tasks"):
         rows += heading("Tasks")
     for task in entry.get("tasks") or []:
@@ -802,7 +807,7 @@ def detail_rows(
         full += ["", hint("enter opens the issue; y copies the key")]
         rows.append((line, DetailItem("jira", key, key, tuple(full))))
     if entry.get("pages"):
-        rows += heading("Pages (this session)")
+        rows += heading("Pages (this session" + ("; plan cancelled)" if cancelled else ")"))
     for page in entry.get("pages") or []:
         title = page.get("title") or Path(page["path"]).name
         added = str(page.get("at") or "")
@@ -812,7 +817,7 @@ def detail_rows(
         line = f"  {paint('muted', added[:10])}  {title}"
         rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
     if entry.get("artifacts"):
-        rows += heading("Artifacts")
+        rows += heading("Artifacts" + (" (plan cancelled)" if cancelled else ""))
     for artifact in entry.get("artifacts") or []:
         title = artifact.get("title") or ""
         url = artifact["url"]
@@ -1110,8 +1115,9 @@ PICK_HELP = (
      ("q", "quit")),
     (("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan"), ("r", "refresh")),
 )  # fmt: skip
-CONFIRM_HELP = ((("j/k", "move"), ("enter", "choose"), ("esc/q", "keep")),)
+CONFIRM_HELP = ((("j", "down to cancel"), ("enter", "choose"), ("esc/q", "keep")),)
 CANCEL_REASON = "Cancelled in the sessions popup"
+NOTIFY_MS = 3000  # how long a message stays in the tmux status line
 PLAN_GROUP = "Plans without a live pane"
 DETAIL_ACTIONS = {"l": "open", "o": "open", "y": "copy", "h": "back"}
 SELECTED_BACKGROUND = "#45475a"  # the marked rows in the details (tab)
@@ -1244,6 +1250,7 @@ class Picker:
         self.rows: list[dict[str, Any] | None] = []
         self.jira: dict[str, dict[str, Any]] = {}
         self.preview_dir: Path | None = None
+        self.status: str | None = None  # the last message, for the header of the next list
         self._jira_settings: dict[str, Any] | None = None
 
     @property
@@ -1328,8 +1335,20 @@ class Picker:
         return lines
 
     def notify(self, message: str) -> None:
-        """Show a short message in the tmux status line; the popup redraws at once."""
-        tmux("display-message", message, runner=self.runner)
+        """Show a message in the tmux status line and in the header of the next list.
+
+        The popup covers the status line, so the header is the place where the message
+        shows for sure.
+        """
+        self.status = message
+        tmux("display-message", "-d", str(NOTIFY_MS), message, runner=self.runner)
+
+    def take_status(self) -> list[str]:
+        """fzf options that show the last message above the list, once (see `notify`)."""
+        if not self.status:
+            return []
+        message, self.status = self.status, None
+        return ["--header", f"\x1b[{STYLES['yellow']}m{message}\x1b[0m"]
 
     def open(self, target: str) -> None:
         try:
@@ -1378,6 +1397,7 @@ class Picker:
                     "--preview-window", "right,60%,wrap,border-left",
                     *vim_options(PICK_ACTIONS, "preview", key_help(PICK_HELP), skip=True),
                     "--bind", f"load:pos({position})",
+                    *self.take_status(),
                 ]  # fmt: skip
                 code, out = fzf(self.lines(color=True), options, self.fzf_runner)
                 if code == FZF_MISSING:
@@ -1479,6 +1499,7 @@ class Picker:
             header.append(
                 "Live claims end: " + ", ".join(f"{task} ({owner})" for task, owner in claims)
             )
+        header.append("To cancel, press j, then enter. Enter on keep, esc or q keeps the plan.")
         lines = ["keep\tkeep the plan", f"cancel\tcancel plan {plan}"]
         options = [
             "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--no-sort",
@@ -1488,6 +1509,7 @@ class Picker:
         ]  # fmt: skip
         code, out = fzf(lines, options, self.fzf_runner)
         if code != 0 or not out or out[0].split("\t", 1)[0] != "cancel":
+            self.notify(f"Kept plan {plan}")
             return False
         try:
             self.hub.cancel_plan(plan, CANCEL_REASON, release_claims=True)
@@ -1540,6 +1562,7 @@ class Picker:
                     DETAIL_ACTIONS, "list", key_help(DETAILS_HELP), quit="quit", skip=True
                 ),
                 "--bind", f"load:pos({position})",
+                *self.take_status(),
             ]  # fmt: skip
             code, out = fzf(lines, options, self.fzf_runner)
             action = out[0] if out else ""

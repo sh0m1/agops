@@ -86,8 +86,11 @@ PANE_FORMAT = "\t".join(
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
 LABEL_OPTION = "@agops_link"
 MARKER_FORMAT = "\t".join(
-    f"#{{{name}}}" for name in ("pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session")
-)
+    f"#{{{name}}}"
+    for name in (
+        "pane_id", LINK_SESSION_OPTION, "@claude_session", "@codex_session", "pane_current_command"
+    )
+)  # fmt: skip
 OPEN_STATUSES = frozenset({"active", "draft"})
 GUESS_MIN_SHARED = 2
 STOPWORDS = frozenset(
@@ -1075,21 +1078,20 @@ def set_labels(
 
 
 def backfill_markers(records: list[dict[str, Any]], runner: Runner | None = None) -> int:
-    """Set `@agops_link_session` on a pane that has no marker; return how many were set.
+    """Set `@agops_link_session` from the open link records; return how many were set.
 
-    A pane qualifies when it has no agops marker and no tmux-agent-status option, and an open
-    link record names it (same pane id and tmux socket). The newest such record wins.
+    A record qualifies for the pane it names (same pane id and tmux socket) when the pane has
+    no tmux-agent-status option. A Claude record needs a pane with no marker that does not run
+    Codex. A Codex record needs a pane that runs `codex`: the Codex hook cannot always reach
+    tmux, so its pane is checked here, and a marker of another Codex session is replaced. The
+    newest record that qualifies wins.
     """
-    wanted: dict[str, dict[str, Any]] = {}
+    wanted: dict[str, list[dict[str, Any]]] = {}
     for record in records:
         where = record.get("tmux")
         if record.get("ended_at") or not isinstance(where, dict) or not where.get("pane"):
             continue
-        newest = wanted.get(where["pane"])
-        if newest is None or str(record.get("updated_at") or "") > str(
-            newest.get("updated_at") or ""
-        ):
-            wanted[where["pane"]] = record
+        wanted.setdefault(where["pane"], []).append(record)
     if not wanted:
         return 0
     socket = (tmux("display-message", "-p", "#{socket_path}", runner=runner) or "").strip()
@@ -1098,17 +1100,28 @@ def backfill_markers(records: list[dict[str, Any]], runner: Runner | None = None
     output = tmux("list-panes", "-a", "-F", MARKER_FORMAT, runner=runner)
     changed = 0
     for line in (output or "").splitlines():
-        parts = (line.split("\t") + [""] * 4)[:4]
-        pane = parts[0]
-        record = wanted.get(pane)
-        if record is None or any(parts[1:]) or record["tmux"].get("socket") != socket:
+        pane, marker, claude_option, codex_option, command = (line.split("\t") + [""] * 5)[:5]
+        if claude_option or codex_option:
             continue
-        value = f"{record['agent']}:{record['session']}"
-        if (
-            tmux("set-option", "-p", "-t", pane, LINK_SESSION_OPTION, value, runner=runner)
-            is not None
-        ):
-            changed += 1
+        newest = sorted(
+            wanted.get(pane, []), key=lambda r: str(r.get("updated_at") or ""), reverse=True
+        )
+        for record in newest:
+            if record["tmux"].get("socket") != socket:
+                continue
+            value = f"{record['agent']}:{record['session']}"
+            if record["agent"] == "codex":
+                fits = command == "codex" and (not marker or marker.startswith("codex:"))
+            else:
+                fits = command != "codex" and not marker
+            if not fits:
+                continue
+            if marker != value and (
+                tmux("set-option", "-p", "-t", pane, LINK_SESSION_OPTION, value, runner=runner)
+                is not None
+            ):
+                changed += 1
+            break
     return changed
 
 

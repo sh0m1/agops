@@ -22,7 +22,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,7 +39,7 @@ from .sessions import (
     set_link_source,
     write_link,
 )
-from .state import PlanState, load_plan, load_state
+from .state import PlanState, load_plan, load_state, parse_time
 from .views import task_status
 
 if TYPE_CHECKING:
@@ -285,11 +285,30 @@ class PlanInfo:
     projects: frozenset[str]
     tasks: dict[str, str]
     words: frozenset[str]
+    last_activity: str | None = None
+    created: str | None = None
+
+
+def local_time(value: str | None) -> datetime | None:
+    """An ISO timestamp as an aware local time; None for a missing or bad value."""
+    if not value:
+        return None
+    try:
+        return parse_time(value).astimezone()
+    except ValueError:
+        return None
+
+
+def plan_date(entry: dict[str, Any]) -> str:
+    """The last-activity date of a plan entry (else its created date), `-` with none."""
+    moment = local_time(entry.get("last_activity")) or local_time(entry.get("created"))
+    return moment.strftime("%Y-%m-%d") if moment else "-"
 
 
 def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
     """Every plan with its status, projects and task titles; open plans get guess words."""
     infos: dict[str, PlanInfo] = {}
+    plan_states = load_state(hub.root).plans
     for summary in hub.list_plans():
         plan_id = str(summary["id"])
         try:
@@ -305,6 +324,7 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
                 if task.get("project"):
                     projects.add(str(task["project"]))
         title = str(summary.get("title") or plan.get("title") or "")
+        plan_state = plan_states.get(plan_id)
         infos[plan_id] = PlanInfo(
             id=plan_id,
             title=title,
@@ -312,6 +332,8 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
             projects=frozenset(projects),
             tasks=tasks,
             words=frozenset(tokens(plan_id) | tokens(title)),
+            last_activity=plan_state.last_event_at if plan_state else None,
+            created=plan_state.first_event_at if plan_state else None,
         )
     return infos
 
@@ -444,14 +466,23 @@ class SessionView:
         return entry
 
     def plan_entries(self, shown: Iterable[str]) -> list[dict[str, Any]]:
-        """One entry per open plan that no pane shows: active first, then draft, then by id."""
+        """One entry per open plan that no pane shows, newest activity first.
+
+        A plan with no activity uses its created time, and one with neither comes last.
+        Ties break by plan id. The status does not affect the order.
+        """
         shown = set(shown)  # read the iterable once: it can be a generator
         hidden = [
             info
             for info in self.plans.values()
             if info.status in OPEN_STATUSES and info.id not in shown
         ]
-        hidden.sort(key=lambda info: (info.status != "active", info.id))
+
+        def newest(info: PlanInfo) -> tuple[float, str]:
+            moment = local_time(info.last_activity) or local_time(info.created)
+            return (-moment.timestamp() if moment else float("inf"), info.id)
+
+        hidden.sort(key=newest)
         return [plan_entry(info) for info in hidden]
 
     def entries(
@@ -550,6 +581,8 @@ def plan_entry(info: PlanInfo) -> dict[str, Any]:
         "pane": f"plan-{info.id}",
         "target": info.status,
         "agent": "plan",
+        "last_activity": info.last_activity,
+        "created": info.created,
         "session": None,
         "name": info.title or info.id,
         "cwd": None,
@@ -741,6 +774,12 @@ def detail_rows(
         line = label("plan") + paint("plan", plan)
         if entry.get("plan_status"):
             line += "  " + state(entry["plan_status"])
+        if entry.get("kind") == "plan":
+            active, made = local_time(entry.get("last_activity")), local_time(entry.get("created"))
+            when = [f"Last activity: {active:%Y-%m-%d %H:%M}"] if active else []
+            when += [f"Created: {made:%Y-%m-%d}"] if made else []
+            if when:
+                line += "  " + paint("muted", "  ".join(when))
         if entry.get("guess"):
             line += "  " + paint("yellow", f"(guess from {entry['source']})")
         title = entry.get("plan_title") or ""
@@ -1378,7 +1417,7 @@ class Picker:
         columns = [
             (
                 entry["target"],
-                entry["agent"],
+                plan_date(entry) if entry.get("kind") == "plan" else entry["agent"],
                 entry["name"].replace("\t", " ")[:44],
                 entry["label"] or "-",
             )

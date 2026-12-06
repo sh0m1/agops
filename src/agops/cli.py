@@ -22,11 +22,14 @@ from .session_view import (
     Picker,
     SessionView,
     color_wanted,
+    done_docs,
     find_pane,
     link_session,
     list_panes,
     own_pane,
+    plan_infos,
     render,
+    render_docs_table,
     render_table,
     set_labels,
 )
@@ -101,6 +104,10 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
     )
     sessions_commands = sessions.add_subparsers(dest="sessions_command", required=True)
     sessions_commands.add_parser("list", help="One line per agent pane; --json adds docs")
+    sessions_docs = sessions_commands.add_parser("docs", help="Docs from done work")
+    sessions_docs.add_argument("--plan")
+    sessions_docs.add_argument("--limit", type=int)
+    sessions_docs.add_argument("--cancelled", action="store_true")
     sessions_show = sessions_commands.add_parser("show", help="Details of one agent pane")
     sessions_show.add_argument(
         "target", nargs="?", help="Pane id (%%21), target (0:5) or session id (default: this pane)"
@@ -311,6 +318,17 @@ def main() -> None:
 
 def sessions_command(hub: Hub, args: argparse.Namespace) -> Any:
     view = SessionView(hub)
+    if args.sessions_command == "docs":
+        docs = done_docs(hub, plan_infos(hub), load_state(hub.root))
+        docs = [
+            doc
+            for doc in docs
+            if (not args.plan or doc["plan"] == args.plan)
+            and (args.cancelled or args.plan or not doc["cancelled"])
+        ]
+        if args.limit is not None:
+            docs = docs[: max(0, args.limit)]
+        return docs if args.json else render_docs_table(docs)
     if args.sessions_command == "link":
         pane = None
         if args.pane:
@@ -617,9 +635,7 @@ def _remote_line(summary: dict[str, Any]) -> str:
 def format_setup_summary(summary: dict[str, Any]) -> str:
     tool_words = {"configured": "configured", "skipped-not-installed": "not installed, skipped"}
     report = summary["doctor"]
-    failing = sorted(
-        key for key, value in report.items() if key not in INFORMATIONAL and not value
-    )
+    failing = sorted(key for key, value in report.items() if key not in INFORMATIONAL and not value)
     if str(report["policy"]).startswith("invalid"):
         failing.append("policy")
     default_marker = " (default)" if summary["profile"] == summary["default_profile"] else ""
@@ -653,7 +669,7 @@ def format_setup_summary(summary: dict[str, Any]) -> str:
         lines.append(f"Warning: {warning}")
     for item in report.get("legacy_install") or []:
         if item.startswith("conflict:"):
-            lines.append(f"Warning: {item[len('conflict: '):]}")
+            lines.append(f"Warning: {item[len('conflict: ') :]}")
     return "\n".join(lines) + "\n"
 
 
@@ -696,9 +712,7 @@ def profile_report(as_json: bool) -> Any:
     if resolution and resolution.source == "explicit":
         lines.append(f"Current hub: explicit path {resolution.root} (AGOPS_REPO or --repo)")
         if resolution.overridden_profile:
-            lines.append(
-                f"Warning: this overrides AGOPS_PROFILE={resolution.overridden_profile}"
-            )
+            lines.append(f"Warning: this overrides AGOPS_PROFILE={resolution.overridden_profile}")
     elif resolution:
         lines.append(f"Current hub: {resolution.profile} (via {resolution.source})")
     if error:
@@ -783,9 +797,7 @@ def run_agent(
     resolved = resolve_model(None, model)
     policy = hub.policy()
     if not resolved and policy and plan_id and task_id:
-        raise ValueError(
-            "agops run needs --model <id> (or AGOPS_MODEL) to claim a tiered task"
-        )
+        raise ValueError("agops run needs --model <id> (or AGOPS_MODEL) to claim a tiered task")
     hub.sync()
     session = str(uuid.uuid4())
     if resolved:

@@ -1378,3 +1378,113 @@ def test_many_marked_plans_list_twelve_and_count_the_rest(
     header = fzf.calls[1][0][fzf.calls[1][0].index("--header") + 1].splitlines()
     assert header[0] == "Cancel 14 plans?" and header[12] == "  extra-11: Extra 11"
     assert header[13] == "  and 2 more"
+
+
+def test_read_artifacts_merges_lines_and_skips_bad_lines(tmp_path: Path) -> None:
+    from agops.sessions import read_artifacts
+
+    path = tmp_path / "artifacts.jsonl"
+    path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "url": "https://claude.ai/code/artifact/a1",
+                        "title": "Report",
+                        "plan": "shared-plan",
+                        "task": "first",
+                        "source": "meta",
+                        "at": "2026-01-01",
+                    }
+                ),
+                "{bad",
+                json.dumps(
+                    {
+                        "url": "https://claude.ai/artifact/a1",
+                        "title": "https://claude.ai/artifact/a1",
+                        "plan": "other-plan",
+                        "source": "session",
+                        "at": "2026-01-02",
+                    }
+                ),
+            ]
+        )
+    )
+    row = read_artifacts(path)[0]
+    assert (row["title"], row["plan"], row["task"], row["source"], row["at"]) == (
+        "Report",
+        "shared-plan",
+        "first",
+        "meta",
+        "2026-01-02",
+    )
+
+
+def test_page_index_is_empty_without_a_pages_folder(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bridge = NotesBridge(hub)
+    monkeypatch.setattr(bridge, "pages_dir", lambda target=None: (tmp_path / "missing", False, ""))
+    assert bridge.page_index() == []
+
+
+def test_done_docs_joins_and_filters(hub: Hub, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agops.session_view import done_docs, plan_infos
+
+    plans = plan_infos(hub)
+    plan = next(iter(plans.values()))
+    plan.status = "completed"
+    monkeypatch.setattr(
+        NotesBridge,
+        "page_index",
+        lambda self: [
+            {
+                "title": "Page",
+                "plan": plan.id,
+                "task": None,
+                "path": "/tmp/page.html",
+                "source": "meta",
+                "at": "2026-01-01T00:00:00Z",
+            },
+            {
+                "title": "Gone",
+                "plan": "gone-plan",
+                "task": None,
+                "path": "/tmp/gone.html",
+                "source": "meta",
+                "at": "2026-01-01T00:00:00Z",
+            },
+        ],
+    )
+    monkeypatch.setattr("agops.session_view.read_artifacts", lambda: [])
+    docs = done_docs(hub, plans, load_state(hub.root))
+    assert [doc["title"] for doc in docs] == ["Page"]
+    assert docs[0]["plan_status"] == "completed"
+
+
+def test_page_index_reads_tags_and_falls_back_to_the_file_name(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bridge = NotesBridge(hub)
+    monkeypatch.setattr(bridge, "pages_dir", lambda target=None: (tmp_path, False, "pages"))
+    (tmp_path / "x.html").write_text(
+        '<meta name="agops-plan" content="shared-plan">'
+        '<meta name="agops-task" content="first"><title>Report</title>'
+    )
+    (tmp_path / "shared-plan-notes.html").write_text("no title")
+    (tmp_path / "big.html").write_bytes(
+        b'<meta name="agops-plan" content="shared-plan">' + b"\xff" * 200000
+    )
+    (tmp_path / ".hidden.html").write_text("hidden")
+    rows = {Path(row["path"]).name: row for row in bridge.page_index()}
+    assert set(rows) == {"x.html", "shared-plan-notes.html", "big.html"}
+    assert (rows["x.html"]["plan"], rows["x.html"]["task"], rows["x.html"]["source"]) == (
+        "shared-plan",
+        "first",
+        "meta",
+    )
+    assert (rows["shared-plan-notes.html"]["title"], rows["shared-plan-notes.html"]["source"]) == (
+        "shared-plan-notes",
+        "name",
+    )
+    assert rows["big.html"]["title"] == "big"

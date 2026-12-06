@@ -19,7 +19,7 @@ from codecs import BOM_UTF8
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -510,9 +510,7 @@ _DEFINITION = re.compile(
     re.escape(DEFINITION_START) + r"\s*```ya?ml\n(.*?)```\s*" + re.escape(DEFINITION_END),
     re.DOTALL,
 )
-_PERSONAL = re.compile(
-    re.escape(PERSONAL_START) + r"\n?(.*?)" + re.escape(PERSONAL_END), re.DOTALL
-)
+_PERSONAL = re.compile(re.escape(PERSONAL_START) + r"\n?(.*?)" + re.escape(PERSONAL_END), re.DOTALL)
 _KEY_DATE_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
 _ID_DATE_SUFFIX = re.compile(r"-\d{8}$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`#(\[\"'])")
@@ -1500,9 +1498,7 @@ def _open_parent(todos: TodoList, item: TodoItem) -> int | None:
     return parent
 
 
-def _todo_tree(
-    todos: TodoList, entries: list[int], dates: list[str]
-) -> list[tuple[int, int]]:
+def _todo_tree(todos: TodoList, entries: list[int], dates: list[str]) -> list[tuple[int, int]]:
     """(index, depth) in display order: top items newest first, children under their parent."""
     listed = set(entries)
     children: dict[int, list[int]] = {}
@@ -1564,9 +1560,7 @@ def _todo_pages(context: _Context, item: TodoItem, note: str) -> list[str]:
     return links
 
 
-def _todo_section(
-    context: _Context, plan_id: str, finished: bool, note: str = ""
-) -> list[str]:
+def _todo_section(context: _Context, plan_id: str, finished: bool, note: str = "") -> list[str]:
     """The plan note's view of the user's todo file: plain bullets, never checkboxes."""
     todos = context.todos
     if todos is None:
@@ -1935,6 +1929,50 @@ class NotesBridge:
                 result["vault_path"] = str(target / vault)
         return result
 
+    def page_index(self) -> list[dict[str, Any]]:
+        """Scan registered pages without reading the full documents."""
+        try:
+            target = self.target()
+        except ValueError:
+            target = None
+        folder, mirrored, vault_folder = self.pages_dir(target)
+        if not folder.is_dir():
+            return []
+        ids = {summary["id"] for summary in self.hub.list_plans()}
+        result = []
+        for file in folder.glob(f"*{PAGE_SUFFIX}"):
+            if file.name.startswith(".") or file.is_symlink() or not file.is_file():
+                continue
+            try:
+                with file.open("rb") as stream:
+                    text = stream.read(65536).decode("utf-8", "replace")
+                at = (
+                    datetime.fromtimestamp(file.stat().st_mtime, UTC)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            except OSError:
+                continue
+            plans = _page_meta(text, PAGE_PLAN_META)
+            tasks = _page_meta(text, PAGE_TASK_META)
+            named = _named_for(file.stem, ids)
+            title = _PAGE_TITLE.search(text)
+            copy = target / DOCS_DIR / vault_folder / file.name if target and mirrored else None
+            result.append(
+                {
+                    "title": " ".join(html.unescape(title.group(1)).split())
+                    if title
+                    else file.stem,
+                    "path": str(file),
+                    "vault_path": str(copy) if copy and copy.is_file() else None,
+                    "plan": plans[0] if plans else named,
+                    "task": tasks[0] if tasks else None,
+                    "source": "meta" if plans else "name" if named else None,
+                    "at": at,
+                }
+            )
+        return result
+
     def recent_pages(
         self, plan_id: str | None = None, limit: int = BRIEF_PAGE_LIMIT
     ) -> list[dict[str, str]]:
@@ -2158,7 +2196,14 @@ class NotesBridge:
         progress = f"{overview['tasks_done']}/{overview['tasks_total']}"
         topics = overview.get("topics") or []
         owned = {
-            "tags", "status", "health", "workspace", "progress", "todos", "last_activity", "topics"
+            "tags",
+            "status",
+            "health",
+            "workspace",
+            "progress",
+            "todos",
+            "last_activity",
+            "topics",
         }
         front: dict[str, Any] = {
             "tags": _with_topic_tags(_as_list(custom.get("tags")), ["agops", "agops/plan"], topics),
@@ -2313,7 +2358,10 @@ class NotesBridge:
 
     def _index(self, overviews: list[dict[str, Any]]) -> str:
         groups: dict[str, list[dict[str, Any]]] = {
-            "active": [], "draft": [], "completed": [], "cancelled": []
+            "active": [],
+            "draft": [],
+            "completed": [],
+            "cancelled": [],
         }
         for item in overviews:
             groups[item["status"]].append(item)
@@ -2944,9 +2992,7 @@ class NotesBridge:
                     warnings.append(f"{relative}: larger than {MAX_DOC_BYTES} bytes; skipped")
                     continue
                 text = (
-                    data.decode("utf-8", errors="replace")
-                    if suffix in {".md", PAGE_SUFFIX}
-                    else ""
+                    data.decode("utf-8", errors="replace") if suffix in {".md", PAGE_SUFFIX} else ""
                 )
                 if any(pattern.search(text) for pattern in SECRET_PATTERNS):
                     warnings.append(f"{relative}: looks like it holds a credential; skipped")
@@ -3016,11 +3062,8 @@ class NotesBridge:
                         _link(plan["title"], "Docs.md", plan["note_path"]) for plan in plans
                     )
                 kind = "" if doc["kind"] == "doc" else f" · {doc['kind']}"
-                lines.append(
-                    f"- {_link(doc['title'], 'Docs.md', doc['relative'])}{kind}{suffix}"
-                )
+                lines.append(f"- {_link(doc['title'], 'Docs.md', doc['relative'])}{kind}{suffix}")
         return _tidy(lines)
-
 
     # --- Read-only mirrors: knowledge, projects, and current agent activity -------------
     #
@@ -3431,9 +3474,7 @@ class NotesBridge:
             return True
         return definition_hash(found[0]) in {baseline.get("definition_hash"), hub_hash}
 
-    def render_all(
-        self, force: bool = False, plan_ids: set[str] | None = None
-    ) -> dict[str, Any]:
+    def render_all(self, force: bool = False, plan_ids: set[str] | None = None) -> dict[str, Any]:
         target = self.target()
         if target is None:
             return {"connected": False}

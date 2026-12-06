@@ -28,18 +28,22 @@ from typing import TYPE_CHECKING, Any
 
 from . import jira as jira_cache
 from .config import jira_settings
+from .notes import NotesBridge
 from .sessions import (
+    ARTIFACT_URL,
     LINK_LIST_LIMIT,
     add_jira,
+    artifact_id,
     list_links,
     new_link,
+    read_artifacts,
     read_link,
     remove_jira,
     resolve_link,
     set_link_source,
     write_link,
 )
-from .state import PlanState, load_plan, load_state, parse_time
+from .state import PlanState, State, load_plan, load_state, parse_time
 from .views import task_status
 
 if TYPE_CHECKING:
@@ -1232,6 +1236,84 @@ def link_session(
         add_jira(record, jira, "manual")
     write_link(record)
     return record
+
+
+def done_docs(hub: Hub, plans: dict[str, PlanInfo], state: State) -> list[dict[str, Any]]:
+    """Join pages, published Artifacts and completed task evidence."""
+    rows = [dict(row, kind="page", url=None) for row in NotesBridge(hub).page_index()]
+    artifacts = read_artifacts()
+    ids = {artifact_id(row["url"]) for row in artifacts}
+    rows.extend(dict(row, kind="artifact", vault_path=None) for row in artifacts)
+    for plan_id, plan_state in state.plans.items():
+        info = plans.get(plan_id)
+        if not info:
+            continue
+        for task_id, task in plan_state.tasks.items():
+            if task_status(plan_state, task_id) != "completed":
+                continue
+            for evidence in task.evidence:
+                for match in ARTIFACT_URL.finditer(evidence):
+                    url = match.group()
+                    key = artifact_id(url)
+                    if key in ids:
+                        continue
+                    ids.add(key)
+                    rows.append(
+                        {
+                            "kind": "artifact",
+                            "url": url,
+                            "path": None,
+                            "vault_path": None,
+                            "plan": plan_id,
+                            "task": task_id,
+                            "title": info.tasks.get(task_id, task_id),
+                            "source": "evidence",
+                            "at": plan_state.completed_at or plan_state.last_event_at,
+                        }
+                    )
+    result = []
+    for row in rows:
+        plan_id = row.get("plan")
+        info = plans.get(plan_id)
+        if not info:
+            continue
+        task = row.get("task")
+        status = task_status(state.plans.get(plan_id), task) if task else None
+        if info.status not in {"completed", "cancelled"} and status != "completed":
+            continue
+        at = row.get("at") or ""
+        moment = local_time(at)
+        result.append(
+            {
+                "kind": row["kind"],
+                "title": row.get("title") or row.get("url") or "",
+                "path": row.get("path"),
+                "url": row.get("url"),
+                "vault_path": row.get("vault_path"),
+                "plan": plan_id,
+                "plan_title": info.title,
+                "plan_status": info.status,
+                "task": task,
+                "task_title": info.tasks.get(task) if task else None,
+                "task_status": status,
+                "date": moment.strftime("%Y-%m-%d") if moment else "-",
+                "at": at,
+                "source": row.get("source"),
+                "cancelled": info.status == "cancelled",
+            }
+        )
+    result.sort(key=lambda row: (row["plan"], row["title"]))
+    result.sort(key=lambda row: row["at"], reverse=True)
+    return result
+
+
+def render_docs_table(docs: list[dict[str, Any]]) -> str:
+    return "\n".join(
+        f"{d['date']}  {d['kind']}  {d['plan']}"
+        + (f"/{d['task']}" if d["task"] else "")
+        + f"  {d['title']}"
+        for d in docs
+    )
 
 
 # Picker

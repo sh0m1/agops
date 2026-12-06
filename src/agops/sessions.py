@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -253,3 +254,66 @@ def prune_links(keep_days: int = LINK_KEEP_DAYS, now: datetime | None = None) ->
         except (OSError, ValueError):
             continue
     return removed
+
+
+ARTIFACT_URL = re.compile(r"https://claude\.ai/(?:code/)?artifacts?/[\w-]+")
+
+
+def artifacts_path() -> Path:
+    return state_root() / "artifacts.jsonl"
+
+
+def artifact_id(url: str) -> str | None:
+    match = ARTIFACT_URL.fullmatch(url)
+    return match.group().rsplit("/", 1)[-1] if match else None
+
+
+def read_artifacts(path: Path | None = None) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    priority: dict[str, int] = {}
+    try:
+        lines = (
+            (path or artifacts_path()).read_text(encoding="utf-8", errors="replace").splitlines()
+        )
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("url"), str):
+            rows.append(row)
+    rows.sort(key=lambda row: str(row.get("at") or ""))
+    for row in rows:
+        key = artifact_id(row["url"])
+        if not key:
+            continue
+        current = merged.setdefault(
+            key,
+            {
+                k: None
+                for k in (
+                    "url",
+                    "title",
+                    "plan",
+                    "task",
+                    "source",
+                    "path",
+                    "agent",
+                    "session",
+                    "tool",
+                    "at",
+                )
+            },
+        )
+        for field in ("url", "title", "path", "agent", "session", "tool", "at"):
+            value = row.get(field)
+            if value and not (field == "title" and value == row["url"]):
+                current[field] = value
+        rank = 2 if row.get("source") == "meta" and row.get("plan") else 1 if row.get("plan") else 0
+        if rank and rank >= priority.get(key, 0):
+            current.update({field: row.get(field) for field in ("plan", "task", "source")})
+            priority[key] = rank
+    return sorted(merged.values(), key=lambda row: row.get("at") or "", reverse=True)

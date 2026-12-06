@@ -363,7 +363,7 @@ def sessions_command(hub: Hub, args: argparse.Namespace) -> Any:
         lines = "".join(line + "\n" for line in result["lines"])
         plans = f"{result['plans']} plan{'' if result['plans'] == 1 else 's'} without a pane"
         return f"{lines}{result['panes']} panes, {plans}, {result['previews']} previews, " + (
-            f"{result['ms']} ms"
+            f"{result['ms']} ms, {result['docs']} docs, {result['docs_ms']} ms docs"
         )
     entries = view.entries()
     if args.sessions_command == "list":

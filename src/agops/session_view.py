@@ -1240,7 +1240,7 @@ def link_session(
 
 def done_docs(hub: Hub, plans: dict[str, PlanInfo], state: State) -> list[dict[str, Any]]:
     """Join pages, published Artifacts and completed task evidence."""
-    rows = [dict(row, kind="page", url=None) for row in NotesBridge(hub).page_index()]
+    rows = [dict(row, kind="page", url=None) for row in NotesBridge(hub).page_index(set(plans))]
     artifacts = read_artifacts()
     ids = {artifact_id(row["url"]) for row in artifacts}
     rows.extend(dict(row, kind="artifact", vault_path=None) for row in artifacts)
@@ -1316,6 +1316,35 @@ def render_docs_table(docs: list[dict[str, Any]]) -> str:
     )
 
 
+def docs_lines(docs: list[dict[str, Any]], color: bool = False) -> list[str]:
+    lines = []
+    for index, doc in enumerate(docs):
+        title = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", " ", doc["title"])
+        title = " ".join(title.split())
+        label = doc["plan"] + (f"/{doc['task']}" if doc.get("task") else "")
+        if color:
+            style = "red" if doc.get("cancelled") else "green"
+            label = f"\x1b[{STYLES[style]}m{label}\x1b[0m"
+        lines.append(f"{index}\t{doc['date']}  {doc['kind']}  {label}  {title}")
+    return lines
+
+
+def doc_preview(doc: dict[str, Any], docs: list[dict[str, Any]], color: bool = False) -> str:
+    task = doc.get("task")
+    lines = [f"Plan: {doc['plan']} ({doc['plan_status']}) {doc['plan_title']}"]
+    if task:
+        lines.append(f"Task: {task} ({doc.get('task_status')}) {doc.get('task_title') or ''}")
+    lines.extend([f"Kind: {doc['kind']}", f"Path: {doc.get('path') or doc.get('url') or ''}"])
+    if doc.get("vault_path"):
+        lines.append(f"Vault copy: {doc['vault_path']}")
+    lines.append(f"Date: {doc['date']}  Source: {doc.get('source') or '-'}")
+    others = [row for row in docs if row is not doc and row["plan"] == doc["plan"]][:5]
+    if others:
+        lines.extend(["", f"Other docs of {doc['plan']}"])
+        lines.extend(f"  {row['kind']}  {row['title']}" for row in others)
+    return "\n".join(lines) + "\n"
+
+
 # Picker
 
 # The lists open in normal mode, as in vim: j and k move, letters run actions, and / or i
@@ -1326,14 +1355,26 @@ def render_docs_table(docs: list[dict[str, Any]]) -> str:
 # of the marked rows, or of the row under the cursor when no row has a mark.
 PICK_ACTIONS = {
     "l": "details", "o": "details", "J": "jira", "n": "note", "L": "link", "r": "refresh",
-    "D": "cancel",
+    "D": "cancel", "d": "docs",
 }  # fmt: skip
 PICK_HELP = (
     (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"), ("esc", "back"),
      ("q", "quit")),
     (("tab", "mark"), ("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan(s)"),
-     ("r", "refresh")),
+     ("r", "refresh"), ("d", "docs")),
 )  # fmt: skip
+DOCS_ACTIONS = {"l": "open", "o": "open", "y": "copy", "n": "note", "c": "cancelled", "h": "back"}
+DOCS_HELP = (
+    (
+        ("j/k", "move"),
+        ("enter/l/o", "open"),
+        ("y", "copy"),
+        ("n", "note"),
+        ("tab", "mark"),
+        ("h/esc", "back"),
+        ("q", "quit"),
+    ),
+)
 CONFIRM_HELP = ((("j", "down to cancel"), ("enter", "choose"), ("esc/q", "keep")),)
 CANCEL_REASON = "Cancelled in the sessions popup"
 CANCEL_LIST_CAP = 12  # plans named in the confirm list before "and N more"
@@ -1486,6 +1527,8 @@ class Picker:
         self.preview_dir: Path | None = None
         self.status: str | None = None  # the last message, for the header of the next list
         self._jira_settings: dict[str, Any] | None = None
+        self._docs: list[dict[str, Any]] | None = None
+        self.show_cancelled = False
 
     @property
     def jira_settings(self) -> dict[str, Any]:
@@ -1658,7 +1701,10 @@ class Picker:
                 elif key == "":
                     self.jump(entry)
                     return 0
-                if key == "details":
+                if key == "docs":
+                    if self.docs() == "quit":
+                        return 0
+                elif key == "details":
                     if self.details(entry) != "back":
                         return 0  # q closed the popup, or the pane row jumped
                 elif key == "jira":
@@ -1672,10 +1718,12 @@ class Picker:
                         self.load()
                 elif key == "cancel":
                     if self.cancel(chosen):
+                        self._docs = None
                         self.load()
                         position = self.stop(position)
                 elif key == "refresh":
                     self.notify("Refreshing Jira...")
+                    self._docs = None
                     self.load("now")
         finally:
             self.cleanup()
@@ -1687,6 +1735,10 @@ class Picker:
             self.load()
             lines = self.lines()
             previews = len(list(self.preview_dir.iterdir())) if self.preview_dir else 0
+            elapsed = round((time.perf_counter() - start) * 1000)
+            docs_start = time.perf_counter()
+            docs = done_docs(self.hub, self.view.plans, load_state(self.hub.root))
+            docs_ms = round((time.perf_counter() - docs_start) * 1000)
         finally:
             self.cleanup()
         return {
@@ -1694,8 +1746,103 @@ class Picker:
             "panes": len(self.entries),
             "plans": len(self.plan_rows),
             "previews": previews,
-            "ms": round((time.perf_counter() - start) * 1000),
+            "ms": elapsed,
+            "docs": len(docs),
+            "docs_ms": docs_ms,
         }
+
+    def docs(self) -> str:
+        if self._docs is None:
+            self._docs = done_docs(self.hub, self.view.plans, load_state(self.hub.root))
+        docs = self._docs
+        if not docs:
+            self.notify("No docs from done work yet")
+            return "back"
+        assert self.preview_dir is not None
+        folder = self.preview_dir / "docs"
+        folder.mkdir(exist_ok=True)
+        position = 1
+        selected = None
+        while True:
+            shown = [doc for doc in docs if self.show_cancelled or not doc["cancelled"]]
+            if selected in shown:
+                position = shown.index(selected) + 1
+            else:
+                position = min(position, max(1, len(shown)))
+            cancelled = sum(bool(doc["cancelled"]) for doc in docs)
+            label = f" docs from done work ({len(docs) - cancelled}"
+            if self.show_cancelled and cancelled:
+                label += f", +{cancelled} cancelled"
+            label += ") "
+            hint = "c hide cancelled" if self.show_cancelled else f"c show {cancelled} cancelled"
+            for index, doc in enumerate(shown):
+                (folder / f"{index}.txt").write_text(doc_preview(doc, docs), encoding="utf-8")
+            options = [
+                "--delimiter",
+                "\t",
+                "--with-nth",
+                "2..",
+                "--layout",
+                "reverse",
+                "--no-sort",
+                "--cycle",
+                "--multi",
+                "--prompt",
+                "/",
+                "--border-label",
+                label,
+                "--preview",
+                f"cat {shlex.quote(str(folder))}/{{1}}.txt 2>/dev/null",
+                *vim_options(
+                    DOCS_ACTIONS,
+                    "list",
+                    key_help(DOCS_HELP) + "\n" + hint,
+                    quit="quit",
+                    marks_for="open",
+                ),
+                "--bind",
+                "enter:print()+accept",
+                "--bind",
+                "y:print(copy)+accept",
+                "--bind",
+                f"load:pos({position})",
+                *self.take_status(),
+            ]
+            code, out = fzf(docs_lines(shown, color=True), options, self.fzf_runner)
+            action = out[0] if out else ""
+            if code not in {0, 1} or action == "back":
+                return "back"
+            if action == "quit":
+                return "quit"
+            chosen = [
+                shown[int(field)]
+                for field in (line.split("\t", 1)[0] for line in out[1:])
+                if field.isdigit() and int(field) < len(shown)
+            ]
+            if chosen:
+                selected = chosen[0]
+                position = shown.index(selected) + 1
+            if action == "cancelled":
+                self.show_cancelled = not self.show_cancelled
+            elif action == "note":
+                for doc in chosen:
+                    self.open_note({"plan": doc["plan"]})
+            elif action == "copy":
+                items = []
+                for doc in chosen:
+                    target = doc.get("path") if doc["kind"] == "page" else doc.get("url")
+                    if target:
+                        items.append(
+                            DetailItem(
+                                "path" if doc["kind"] == "page" else "url", target, target, ()
+                            )
+                        )
+                self.copy(items)
+            elif action in {"", "open"}:
+                for doc in chosen:
+                    target = doc.get("path") if doc["kind"] == "page" else doc.get("url")
+                    if target:
+                        self.open(target)
 
     def jump(self, entry: dict[str, Any]) -> None:
         pane = entry["pane"]

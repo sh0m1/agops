@@ -941,6 +941,10 @@ def test_cli_pick_dry_run(hub: Hub, pick_env: list[list[str]]) -> None:
     # No pane shows the draft plan, so it is in the group below the panes.
     assert re.search(r"\nPlans without a live pane\ndraft  \d{4}-\d\d-\d\d  Shared plan ", out)
     assert "2 panes, 1 plan without a pane, 3 previews, " in out
+    args = cli.build_parser().parse_args(
+        ["--json", "--repo", str(hub.root), "sessions", "pick", "--dry-run"]
+    )
+    assert "docs_ms" in cli.dispatch(args)
 
 
 def _full_entry() -> dict[str, Any]:
@@ -1010,7 +1014,7 @@ def test_esc_goes_from_search_to_normal_mode_then_clears_then_closes(
         "FZF_TOTAL_COUNT": "5",
     }
     done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
-    assert done.stdout == expected.format(keys="j,k,g,G,q,/,i,l,o,J,n,L,r,D") + "\n"
+    assert done.stdout == expected.format(keys="j,k,g,G,q,/,i,l,o,J,n,L,r,D,d") + "\n"
 
 
 def test_todo_text_drops_link_syntax_and_the_plan_link() -> None:
@@ -1437,7 +1441,7 @@ def test_done_docs_joins_and_filters(hub: Hub, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(
         NotesBridge,
         "page_index",
-        lambda self: [
+        lambda self, plan_ids=None: [
             {
                 "title": "Page",
                 "plan": plan.id,
@@ -1488,3 +1492,196 @@ def test_page_index_reads_tags_and_falls_back_to_the_file_name(
         "name",
     )
     assert rows["big.html"]["title"] == "big"
+
+
+def test_docs_lines_keep_one_line_per_doc() -> None:
+    from agops.session_view import docs_lines
+
+    lines = docs_lines(
+        [
+            {
+                "date": "2026-01-01",
+                "kind": "page",
+                "plan": "shared-plan",
+                "task": None,
+                "title": "a\tb\nc\x1b[31m",
+                "cancelled": False,
+            }
+        ]
+    )
+    assert len(lines) == 1 and lines[0].count("\t") == 1
+    assert "a b c" in lines[0]
+
+
+def test_d_with_no_docs_notifies_and_stays(
+    hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("agops.session_view.done_docs", lambda *args: [])
+    tmux = FakeTmux()
+    fzf = FakeFzf((0, "docs\n%0\tx\n"), (130, ""))
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    assert _said(tmux, "No docs from done work yet")
+    assert len(fzf.calls) == 2
+
+
+def test_d_opens_docs_and_shows_cancelled(
+    hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agops.session_view import OPENER
+
+    def doc(plan: str, kind: str, cancelled: bool, path: str | None, url: str | None) -> dict:
+        return {
+            "plan": plan,
+            "plan_title": "Plan",
+            "plan_status": "cancelled" if cancelled else "completed",
+            "task": "first",
+            "task_title": "First",
+            "task_status": "completed",
+            "kind": kind,
+            "title": "Report",
+            "date": "2026-01-01",
+            "at": "2026-01-01T00:00:00Z",
+            "source": "meta",
+            "cancelled": cancelled,
+            "path": path,
+            "url": url,
+            "vault_path": None,
+        }
+
+    docs = [
+        doc("shared-plan", "artifact", False, None, "https://claude.ai/artifact/a1"),
+        doc("other-plan", "page", True, "/tmp/example.html", None),
+    ]
+    monkeypatch.setattr("agops.session_view.done_docs", lambda *args: docs)
+    fzf = FakeFzf(
+        (0, "docs\n%0\tx\n"),
+        (0, "cancelled\n0\tx\n"),
+        (0, "\n1\tx\n"),
+        (0, "copy\n0\tx\n"),
+        (0, "back\n0\tx\n"),
+        (130, ""),
+    )
+    opener, copier = Recorder(), Recorder()
+    Picker(hub, runner=FakeTmux(), fzf_runner=fzf, open_runner=opener, copy_runner=copier).run()
+    assert "other-plan" not in fzf.calls[1][1]
+    assert "other-plan" in fzf.calls[2][1]
+    assert any("+1 cancelled" in option for option in fzf.calls[2][0])
+    assert [OPENER, "/tmp/example.html"] in opener.calls
+    assert copier.calls
+    assert PICK_ACTIONS["d"] == "docs"
+
+
+def test_cli_sessions_docs_hides_cancelled_unless_asked(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        {
+            "plan": "shared-plan",
+            "cancelled": False,
+            "date": "2026-01-01",
+            "kind": "page",
+            "task": None,
+            "title": "Report",
+        },
+        {
+            "plan": "other-plan",
+            "cancelled": True,
+            "date": "2026-01-01",
+            "kind": "page",
+            "task": None,
+            "title": "Other",
+        },
+    ]
+    monkeypatch.setattr(cli, "done_docs", lambda *args: rows)
+
+    def run(*extra: str) -> Any:
+        args = cli.build_parser().parse_args(["--repo", str(hub.root), "sessions", "docs", *extra])
+        return cli.dispatch(args)
+
+    assert "other-plan" not in run()
+    assert "other-plan" in run("--cancelled")
+    assert "other-plan" in run("--plan", "other-plan")
+    args = cli.build_parser().parse_args(
+        ["--json", "--repo", str(hub.root), "sessions", "docs", "--limit", "1"]
+    )
+    assert cli.dispatch(args) == rows[:1]
+
+
+def test_done_docs_joins_evidence_and_completed_tasks(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agops.session_view import done_docs
+    from agops.state import State, TaskState
+
+    def info(plan: str, status: str) -> PlanInfo:
+        return PlanInfo(
+            plan, plan, status, frozenset(), {"first": "First", "second": "Second"}, frozenset()
+        )
+
+    plans = {
+        p: info(p, status)
+        for p, status in [
+            ("shared-plan", "completed"),
+            ("other-plan", "cancelled"),
+            ("open-plan", "active"),
+        ]
+    }
+    state = State()
+    state.plan("shared-plan").tasks["first"] = TaskState(
+        status="completed",
+        evidence=["https://claude.ai/artifact/ev1", "https://claude.ai/artifact/indexed"],
+    )
+    state.plan("shared-plan").completed_at = "2026-01-01T00:00:00Z"
+    state.plan("open-plan").tasks["first"] = TaskState(status="completed")
+    state.plan("open-plan").tasks["second"] = TaskState(status="ready")
+    monkeypatch.setattr(
+        NotesBridge,
+        "page_index",
+        lambda self, plan_ids=None: [
+            {
+                "plan": "other-plan",
+                "task": None,
+                "title": "Cancelled",
+                "path": "/tmp/page.html",
+                "source": "meta",
+                "at": "2026-01-02T00:00:00Z",
+            },
+            {
+                "plan": "open-plan",
+                "task": "second",
+                "title": "Open",
+                "path": "/tmp/open.html",
+                "source": "meta",
+                "at": "2026-01-03T00:00:00Z",
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        "agops.session_view.read_artifacts",
+        lambda: [
+            {
+                "url": "https://claude.ai/code/artifact/indexed",
+                "plan": "open-plan",
+                "task": "first",
+                "title": "Indexed",
+                "source": "meta",
+                "at": "2026-01-04T00:00:00Z",
+            },
+            {
+                "url": "https://claude.ai/artifact/gone",
+                "plan": "gone-plan",
+                "task": None,
+                "title": "Gone",
+                "source": "meta",
+                "at": "2026-01-05T00:00:00Z",
+            },
+        ],
+    )
+    docs = done_docs(hub, plans, state)
+    assert [(row["plan"], row["source"]) for row in docs] == [
+        ("open-plan", "meta"),
+        ("other-plan", "meta"),
+        ("shared-plan", "evidence"),
+    ]
+    assert docs[1]["cancelled"]
+    assert docs[2]["url"] == "https://claude.ai/artifact/ev1"

@@ -1929,7 +1929,7 @@ class NotesBridge:
                 result["vault_path"] = str(target / vault)
         return result
 
-    def page_index(self) -> list[dict[str, Any]]:
+    def page_index(self, plan_ids: set[str] | None = None) -> list[dict[str, Any]]:
         """Scan registered pages without reading the full documents."""
         try:
             target = self.target()
@@ -1938,7 +1938,7 @@ class NotesBridge:
         folder, mirrored, vault_folder = self.pages_dir(target)
         if not folder.is_dir():
             return []
-        ids = {summary["id"] for summary in self.hub.list_plans()}
+        ids = plan_ids if plan_ids is not None else {s["id"] for s in self.hub.list_plans()}
         result = []
         for file in folder.glob(f"*{PAGE_SUFFIX}"):
             if file.name.startswith(".") or file.is_symlink() or not file.is_file():

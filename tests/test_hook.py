@@ -256,7 +256,6 @@ def test_capture_records_claims_pages_artifacts_and_jira_keys(tmp_path: Path) ->
     assert result["options"]["@agops_link_session"] == "claude:s1"
 
 
-
 def test_capture_indexes_mcp_artifact_publishes(tmp_path: Path) -> None:
     tagged = (
         '<html><head><meta name="agops-plan" content="other-plan">'
@@ -269,16 +268,31 @@ def test_capture_indexes_mcp_artifact_publishes(tmp_path: Path) -> None:
             tool(
                 "mcp__agops__hub_claim_task", {"plan_id": "shared-plan", "task_id": "first"}, claim
             ),
-            tool("mcp__claude-artifacts__publish_version", {"content": tagged},
-                 '{"url": "https://claude.ai/artifact/a1"}'),
-            tool("mcp__claude-artifacts__publish_files",
-                 {"files": [{"as": "css/site.css", "path": "/work/site.css"},
-                            {"as": "index.html", "path": "/work/page.html"}]},
-                 '{"url": "https://claude.ai/artifact/b2"}'),
-            tool("mcp__claude-artifacts__edit_version", {"slug": "a1", "edits": []},
-                 '{"url": "https://claude.ai/artifact/a1"}'),
-            tool("mcp__claude-artifacts__publish_version", {"content": "<html></html>"},
-                 '{"isError": true, "url": "https://claude.ai/artifact/c3"}'),
+            tool(
+                "mcp__claude-artifacts__publish_version",
+                {"content": tagged},
+                '{"url": "https://claude.ai/artifact/a1"}',
+            ),
+            tool(
+                "mcp__claude-artifacts__publish_files",
+                {
+                    "files": [
+                        {"as": "css/site.css", "path": "/work/site.css"},
+                        {"as": "index.html", "path": "/work/page.html"},
+                    ]
+                },
+                '{"url": "https://claude.ai/artifact/b2"}',
+            ),
+            tool(
+                "mcp__claude-artifacts__edit_version",
+                {"slug": "a1", "edits": []},
+                '{"url": "https://claude.ai/artifact/a1"}',
+            ),
+            tool(
+                "mcp__claude-artifacts__publish_version",
+                {"content": "<html></html>"},
+                '{"isError": true, "url": "https://claude.ai/artifact/c3"}',
+            ),
         ],
         tmp_path,
         files={"/work/page.html": "<title>Page file</title>"},
@@ -294,7 +308,8 @@ def test_capture_indexes_mcp_artifact_publishes(tmp_path: Path) -> None:
     assert index[2]["title"] == "Run report"
     assert {e["agent"] for e in index} == {"claude"} and {e["session"] for e in index} == {"s1"}
     assert [a["url"] for a in result["records"]["claude-s1"]["artifacts"]] == [
-        "https://claude.ai/artifact/a1", "https://claude.ai/artifact/b2",
+        "https://claude.ai/artifact/a1",
+        "https://claude.ai/artifact/b2",
     ]
 
 
@@ -312,15 +327,19 @@ appendArtifactIndex({{ url: 'third' }});
 """
     subprocess.run(
         [shutil.which("node") or "node", "--input-type=module", "-e", program],
-        check=True, capture_output=True, text=True,
+        check=True,
+        capture_output=True,
+        text=True,
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
     )
     index = state / "artifacts.jsonl"
     assert [json.loads(line) for line in index.read_text().splitlines()] == [
-        {"url": "first"}, {"url": "second"},
+        {"url": "first"},
+        {"url": "second"},
     ]
     assert index.stat().st_mode & 0o777 == 0o600
     assert state.stat().st_mode & 0o777 == 0o700
+
 
 def test_capture_skips_failed_commands_and_tool_errors(tmp_path: Path) -> None:
     result = run_capture(

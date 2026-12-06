@@ -28,7 +28,6 @@ from typing import TYPE_CHECKING, Any
 
 from . import jira as jira_cache
 from .config import jira_settings
-from .notes import NotesBridge
 from .sessions import (
     ARTIFACT_URL,
     LINK_LIST_LIMIT,
@@ -1239,7 +1238,14 @@ def link_session(
 
 
 def done_docs(hub: Hub, plans: dict[str, PlanInfo], state: State) -> list[dict[str, Any]]:
-    """Join pages, published Artifacts and completed task evidence."""
+    """The pages and Artifacts of done plans and tasks, newest first.
+
+    A doc is done when its plan is completed or cancelled, or its task is completed. Pages
+    come from the pages folder, Artifacts from the index the hook writes and from completed
+    tasks' evidence; an index row wins over an evidence row for the same Artifact.
+    """
+    from .notes import NotesBridge
+
     rows = [dict(row, kind="page", url=None) for row in NotesBridge(hub).page_index(set(plans))]
     artifacts = read_artifacts()
     ids = {artifact_id(row["url"]) for row in artifacts}
@@ -1330,18 +1336,33 @@ def docs_lines(docs: list[dict[str, Any]], color: bool = False) -> list[str]:
 
 
 def doc_preview(doc: dict[str, Any], docs: list[dict[str, Any]], color: bool = False) -> str:
-    task = doc.get("task")
-    lines = [f"Plan: {doc['plan']} ({doc['plan_status']}) {doc['plan_title']}"]
-    if task:
-        lines.append(f"Task: {task} ({doc.get('task_status')}) {doc.get('task_title') or ''}")
-    lines.extend([f"Kind: {doc['kind']}", f"Path: {doc.get('path') or doc.get('url') or ''}"])
+    """The preview of one doc: plan, task, where it is, and up to 5 other docs of its plan."""
+    paint = _painter(color)
+
+    def label(name: str) -> str:
+        return paint("label", f"{name:<9}")
+
+    def state(text: str | None) -> str:
+        return paint(status_style(text or ""), f"[{text}]") if text else ""
+
+    lines = [label("plan") + paint("plan", doc["plan"]) + "  " + state(doc["plan_status"])]
+    lines += [" " * 9 + paint("sub", doc["plan_title"])] if doc.get("plan_title") else []
+    if doc.get("task"):
+        lines.append(label("task") + paint("task", doc["task"]) + "  " + state(doc["task_status"]))
+        lines += [" " * 9 + paint("sub", doc["task_title"])] if doc.get("task_title") else []
+    lines.append(label("kind") + paint("kind", doc["kind"]))
+    if doc.get("url"):
+        lines.append(label("url") + paint("url", doc["url"]))
+    if doc.get("path"):
+        lines.append(label("path") + _home(doc["path"]))
     if doc.get("vault_path"):
-        lines.append(f"Vault copy: {doc['vault_path']}")
-    lines.append(f"Date: {doc['date']}  Source: {doc.get('source') or '-'}")
+        lines.append(label("vault") + _home(doc["vault_path"]))
+    lines.append(label("date") + doc["date"] + paint("muted", f"  ({doc.get('source') or '-'})"))
     others = [row for row in docs if row is not doc and row["plan"] == doc["plan"]][:5]
     if others:
-        lines.extend(["", f"Other docs of {doc['plan']}"])
-        lines.extend(f"  {row['kind']}  {row['title']}" for row in others)
+        rule = " " + "─" * max(RULE_WIDTH - len(doc["plan"]) - 15, 3) if color else ""
+        lines += ["", paint("heading", f"Other docs of {doc['plan']}") + paint("rule", rule)]
+        lines += [f"  {paint('muted', f'{row["kind"]:<8}')} {row['title']}" for row in others]
     return "\n".join(lines) + "\n"
 
 
@@ -1774,9 +1795,15 @@ class Picker:
             if self.show_cancelled and cancelled:
                 label += f", +{cancelled} cancelled"
             label += ") "
-            hint = "c hide cancelled" if self.show_cancelled else f"c show {cancelled} cancelled"
+            hint = ""
+            if cancelled:
+                hint = (
+                    "c hide cancelled" if self.show_cancelled else f"c show {cancelled} cancelled"
+                )
             for index, doc in enumerate(shown):
-                (folder / f"{index}.txt").write_text(doc_preview(doc, docs), encoding="utf-8")
+                (folder / f"{index}.txt").write_text(
+                    doc_preview(doc, docs, color=True), encoding="utf-8"
+                )
             options = [
                 "--delimiter",
                 "\t",
@@ -1796,7 +1823,7 @@ class Picker:
                 *vim_options(
                     DOCS_ACTIONS,
                     "list",
-                    key_help(DOCS_HELP) + "\n" + hint,
+                    key_help(DOCS_HELP) + ("\n" + hint if hint else ""),
                     quit="quit",
                     marks_for="open",
                 ),

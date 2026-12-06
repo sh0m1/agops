@@ -635,7 +635,9 @@ def _remote_line(summary: dict[str, Any]) -> str:
 def format_setup_summary(summary: dict[str, Any]) -> str:
     tool_words = {"configured": "configured", "skipped-not-installed": "not installed, skipped"}
     report = summary["doctor"]
-    failing = sorted(key for key, value in report.items() if key not in INFORMATIONAL and not value)
+    failing = sorted(
+        key for key, value in report.items() if key not in INFORMATIONAL and not value
+    )
     if str(report["policy"]).startswith("invalid"):
         failing.append("policy")
     default_marker = " (default)" if summary["profile"] == summary["default_profile"] else ""
@@ -669,7 +671,7 @@ def format_setup_summary(summary: dict[str, Any]) -> str:
         lines.append(f"Warning: {warning}")
     for item in report.get("legacy_install") or []:
         if item.startswith("conflict:"):
-            lines.append(f"Warning: {item[len('conflict: ') :]}")
+            lines.append(f"Warning: {item[len('conflict: '):]}")
     return "\n".join(lines) + "\n"
 
 
@@ -712,7 +714,9 @@ def profile_report(as_json: bool) -> Any:
     if resolution and resolution.source == "explicit":
         lines.append(f"Current hub: explicit path {resolution.root} (AGOPS_REPO or --repo)")
         if resolution.overridden_profile:
-            lines.append(f"Warning: this overrides AGOPS_PROFILE={resolution.overridden_profile}")
+            lines.append(
+                f"Warning: this overrides AGOPS_PROFILE={resolution.overridden_profile}"
+            )
     elif resolution:
         lines.append(f"Current hub: {resolution.profile} (via {resolution.source})")
     if error:
@@ -797,7 +801,9 @@ def run_agent(
     resolved = resolve_model(None, model)
     policy = hub.policy()
     if not resolved and policy and plan_id and task_id:
-        raise ValueError("agops run needs --model <id> (or AGOPS_MODEL) to claim a tiered task")
+        raise ValueError(
+            "agops run needs --model <id> (or AGOPS_MODEL) to claim a tiered task"
+        )
     hub.sync()
     session = str(uuid.uuid4())
     if resolved:

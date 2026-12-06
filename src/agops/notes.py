@@ -510,7 +510,9 @@ _DEFINITION = re.compile(
     re.escape(DEFINITION_START) + r"\s*```ya?ml\n(.*?)```\s*" + re.escape(DEFINITION_END),
     re.DOTALL,
 )
-_PERSONAL = re.compile(re.escape(PERSONAL_START) + r"\n?(.*?)" + re.escape(PERSONAL_END), re.DOTALL)
+_PERSONAL = re.compile(
+    re.escape(PERSONAL_START) + r"\n?(.*?)" + re.escape(PERSONAL_END), re.DOTALL
+)
 _KEY_DATE_SUFFIX = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8})$")
 _ID_DATE_SUFFIX = re.compile(r"-\d{8}$")
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9`#(\[\"'])")
@@ -1498,7 +1500,9 @@ def _open_parent(todos: TodoList, item: TodoItem) -> int | None:
     return parent
 
 
-def _todo_tree(todos: TodoList, entries: list[int], dates: list[str]) -> list[tuple[int, int]]:
+def _todo_tree(
+    todos: TodoList, entries: list[int], dates: list[str]
+) -> list[tuple[int, int]]:
     """(index, depth) in display order: top items newest first, children under their parent."""
     listed = set(entries)
     children: dict[int, list[int]] = {}
@@ -1560,7 +1564,9 @@ def _todo_pages(context: _Context, item: TodoItem, note: str) -> list[str]:
     return links
 
 
-def _todo_section(context: _Context, plan_id: str, finished: bool, note: str = "") -> list[str]:
+def _todo_section(
+    context: _Context, plan_id: str, finished: bool, note: str = ""
+) -> list[str]:
     """The plan note's view of the user's todo file: plain bullets, never checkboxes."""
     todos = context.todos
     if todos is None:
@@ -2196,14 +2202,7 @@ class NotesBridge:
         progress = f"{overview['tasks_done']}/{overview['tasks_total']}"
         topics = overview.get("topics") or []
         owned = {
-            "tags",
-            "status",
-            "health",
-            "workspace",
-            "progress",
-            "todos",
-            "last_activity",
-            "topics",
+            "tags", "status", "health", "workspace", "progress", "todos", "last_activity", "topics"
         }
         front: dict[str, Any] = {
             "tags": _with_topic_tags(_as_list(custom.get("tags")), ["agops", "agops/plan"], topics),
@@ -2358,10 +2357,7 @@ class NotesBridge:
 
     def _index(self, overviews: list[dict[str, Any]]) -> str:
         groups: dict[str, list[dict[str, Any]]] = {
-            "active": [],
-            "draft": [],
-            "completed": [],
-            "cancelled": [],
+            "active": [], "draft": [], "completed": [], "cancelled": []
         }
         for item in overviews:
             groups[item["status"]].append(item)
@@ -2992,7 +2988,9 @@ class NotesBridge:
                     warnings.append(f"{relative}: larger than {MAX_DOC_BYTES} bytes; skipped")
                     continue
                 text = (
-                    data.decode("utf-8", errors="replace") if suffix in {".md", PAGE_SUFFIX} else ""
+                    data.decode("utf-8", errors="replace")
+                    if suffix in {".md", PAGE_SUFFIX}
+                    else ""
                 )
                 if any(pattern.search(text) for pattern in SECRET_PATTERNS):
                     warnings.append(f"{relative}: looks like it holds a credential; skipped")
@@ -3062,8 +3060,11 @@ class NotesBridge:
                         _link(plan["title"], "Docs.md", plan["note_path"]) for plan in plans
                     )
                 kind = "" if doc["kind"] == "doc" else f" · {doc['kind']}"
-                lines.append(f"- {_link(doc['title'], 'Docs.md', doc['relative'])}{kind}{suffix}")
+                lines.append(
+                    f"- {_link(doc['title'], 'Docs.md', doc['relative'])}{kind}{suffix}"
+                )
         return _tidy(lines)
+
 
     # --- Read-only mirrors: knowledge, projects, and current agent activity -------------
     #
@@ -3474,7 +3475,9 @@ class NotesBridge:
             return True
         return definition_hash(found[0]) in {baseline.get("definition_hash"), hub_hash}
 
-    def render_all(self, force: bool = False, plan_ids: set[str] | None = None) -> dict[str, Any]:
+    def render_all(
+        self, force: bool = False, plan_ids: set[str] | None = None
+    ) -> dict[str, Any]:
         target = self.target()
         if target is None:
             return {"connected": False}

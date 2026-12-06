@@ -1322,16 +1322,28 @@ def render_docs_table(docs: list[dict[str, Any]]) -> str:
     )
 
 
+DOC_LABEL_WIDTH = 44  # the plan/task column of the docs list, cut with an ellipsis
+
+
 def docs_lines(docs: list[dict[str, Any]], color: bool = False) -> list[str]:
+    """One fzf line per doc: its index, a tab, then date, kind, plan/task and title.
+
+    The plan/task column is padded to the widest label (at most DOC_LABEL_WIDTH), so the
+    titles line up. Tabs, newlines and ANSI codes in a title become single spaces.
+    """
+    paint = _painter(color)
+    labels = [doc["plan"] + (f"/{doc['task']}" if doc.get("task") else "") for doc in docs]
+    width = min(max(map(len, labels), default=0), DOC_LABEL_WIDTH)
     lines = []
-    for index, doc in enumerate(docs):
+    for index, (doc, label) in enumerate(zip(docs, labels, strict=True)):
         title = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", " ", doc["title"])
         title = " ".join(title.split())
-        label = doc["plan"] + (f"/{doc['task']}" if doc.get("task") else "")
-        if color:
-            style = "red" if doc.get("cancelled") else "green"
-            label = f"\x1b[{STYLES[style]}m{label}\x1b[0m"
-        lines.append(f"{index}\t{doc['date']}  {doc['kind']}  {label}  {title}")
+        cell = f"{cut(label, width):<{width}}"
+        style = "red" if doc.get("cancelled") else "green"
+        lines.append(
+            f"{index}\t{paint('muted', doc['date'])}  {paint('kind', f'{doc["kind"]:<8}')} "
+            f"{paint(style, cell)}  {title}"
+        )
     return lines
 
 
@@ -1816,10 +1828,19 @@ class Picker:
                 "--multi",
                 "--prompt",
                 "/",
+                "--border=top",
                 "--border-label",
                 label,
+                "--border-label-pos",
+                "3",
+                "--color",
+                f"selected-bg:{SELECTED_BACKGROUND}",
+                "--ellipsis",
+                "\u2026",
                 "--preview",
                 f"cat {shlex.quote(str(folder))}/{{1}}.txt 2>/dev/null",
+                "--preview-window",
+                "right,45%,wrap,border-left",
                 *vim_options(
                     DOCS_ACTIONS,
                     "list",

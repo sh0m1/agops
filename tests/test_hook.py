@@ -112,9 +112,11 @@ const { captureLink } = await import(%(hook)s);
 const options = {};
 const store = new Map(Object.entries(%(seed)s));
 const calls = [];
+const index = [];
 const files = %(files)s;
 const dependencies = {
   agent: %(agent)s,
+  appendIndex: (entry) => index.push(entry),
   readLink: (agent, session) => structuredClone(store.get(`${agent}-${session}`) ?? null),
   writeLink: (record) => store.set(`${record.agent}-${record.session}`, structuredClone(record)),
   tmux: (args) => {
@@ -138,7 +140,7 @@ for (const input of %(events)s) {
   changed.push(captureLink(input, input.hook_event_name, '/work', dependencies) !== null);
 }
 const records = Object.fromEntries(store);
-process.stdout.write(JSON.stringify({ records, calls, options, changed }));
+process.stdout.write(JSON.stringify({ records, calls, options, changed, index }));
 """
 
 
@@ -234,6 +236,9 @@ def test_capture_records_claims_pages_artifacts_and_jira_keys(tmp_path: Path) ->
         files={"/work/docs/other.html": page},
     )
 
+    assert [(e["tool"], e["plan"], e["source"]) for e in result["index"]] == [
+        ("Artifact", "shared-plan", "session")
+    ]
     record = result["records"]["claude-s1"]
     assert result["changed"] == [True, True, True, True, True, True, False]
     assert (record["plan"], record["task"], record["source"]) == ("shared-plan", "first", "claim")
@@ -250,6 +255,72 @@ def test_capture_records_claims_pages_artifacts_and_jira_keys(tmp_path: Path) ->
     assert result["options"]["@agops_link"] == "shared-plan/first · OPS-9"
     assert result["options"]["@agops_link_session"] == "claude:s1"
 
+
+
+def test_capture_indexes_mcp_artifact_publishes(tmp_path: Path) -> None:
+    tagged = (
+        '<html><head><meta name="agops-plan" content="other-plan">'
+        '<meta name="agops-task" content="t2"><title>Run  report</title></head></html>'
+    )
+    claim = [{"type": "text", "text": '{"ok": true}'}]
+    result = run_capture(
+        [
+            event("SessionStart", source="startup"),
+            tool(
+                "mcp__agops__hub_claim_task", {"plan_id": "shared-plan", "task_id": "first"}, claim
+            ),
+            tool("mcp__claude-artifacts__publish_version", {"content": tagged},
+                 '{"url": "https://claude.ai/artifact/a1"}'),
+            tool("mcp__claude-artifacts__publish_files",
+                 {"files": [{"as": "css/site.css", "path": "/work/site.css"},
+                            {"as": "index.html", "path": "/work/page.html"}]},
+                 '{"url": "https://claude.ai/artifact/b2"}'),
+            tool("mcp__claude-artifacts__edit_version", {"slug": "a1", "edits": []},
+                 '{"url": "https://claude.ai/artifact/a1"}'),
+            tool("mcp__claude-artifacts__publish_version", {"content": "<html></html>"},
+                 '{"isError": true, "url": "https://claude.ai/artifact/c3"}'),
+        ],
+        tmp_path,
+        files={"/work/page.html": "<title>Page file</title>"},
+    )
+    index = result["index"]
+    assert [(e["url"], e["plan"], e["task"], e["source"], e["tool"]) for e in index] == [
+        ("https://claude.ai/artifact/a1", "other-plan", "t2", "meta", "publish_version"),
+        ("https://claude.ai/artifact/b2", "shared-plan", "first", "session", "publish_files"),
+        ("https://claude.ai/artifact/a1", "shared-plan", "first", "session", "edit_version"),
+    ]
+    assert index[0]["title"] == "Run report" and index[0]["path"] is None
+    assert index[1]["path"] == "/work/page.html" and index[1]["title"] == "Page file"
+    assert index[2]["title"] == "Run report"
+    assert {e["agent"] for e in index} == {"claude"} and {e["session"] for e in index} == {"s1"}
+    assert [a["url"] for a in result["records"]["claude-s1"]["artifacts"]] == [
+        "https://claude.ai/artifact/a1", "https://claude.ai/artifact/b2",
+    ]
+
+
+def test_artifact_index_append_is_private_and_never_throws(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    blocked = tmp_path / "blocked"
+    blocked.write_text("file")
+    program = f"""
+const {{ appendArtifactIndex }} = await import({json.dumps(HOOK.as_uri())});
+process.env.AGOPS_STATE_DIR = {json.dumps(str(state))};
+appendArtifactIndex({{ url: 'first' }});
+appendArtifactIndex({{ url: 'second' }});
+process.env.AGOPS_STATE_DIR = {json.dumps(str(blocked))};
+appendArtifactIndex({{ url: 'third' }});
+"""
+    subprocess.run(
+        [shutil.which("node") or "node", "--input-type=module", "-e", program],
+        check=True, capture_output=True, text=True,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)},
+    )
+    index = state / "artifacts.jsonl"
+    assert [json.loads(line) for line in index.read_text().splitlines()] == [
+        {"url": "first"}, {"url": "second"},
+    ]
+    assert index.stat().st_mode & 0o777 == 0o600
+    assert state.stat().st_mode & 0o777 == 0o700
 
 def test_capture_skips_failed_commands_and_tool_errors(tmp_path: Path) -> None:
     result = run_capture(

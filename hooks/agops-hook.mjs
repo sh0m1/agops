@@ -14,7 +14,7 @@
 // than a knowledge-store push.
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -268,7 +268,8 @@ const TASK_TOOL = /(?:^|__)hub_(?:claim|checkpoint|complete|heartbeat)_task$/;
 const PAGE_TOOL = /(?:^|__)hub_add_page$/;
 const TASK_COMMAND = /\bagops\b[^\n|;&]*?\btask\s+(?:claim|checkpoint|complete|heartbeat)\s+([\w.-]+)\s+([\w.-]+)/g;
 const PAGE_COMMAND = /\bagops\b[^\n|;&]*?\bpage\s+add\s+("[^"]+"|'[^']+'|\S+)([^\n|;&]*)/g;
-const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifact\/[\w-]+/;
+const ARTIFACT_TOOL = /^(?:Artifact|mcp__[\w-]*artifacts?__(?:publish_version|publish_files|edit_version))$/;
+const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifacts?\/[\w-]+/;
 const PAGE_TITLE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const FAILED_RESPONSE = /\\?"ok\\?"\s*:\s*false|\\?"isError\\?"\s*:\s*true|(?:^|\\n|")agops: /;
 
@@ -278,6 +279,20 @@ function linkRoot() {
     ? path.resolve(configured.replace(/^~(?=$|\/)/, HOME))
     : path.join(HOME, '.local', 'state', 'agops');
   return path.join(base, 'links');
+}
+
+function artifactIndexFile() {
+  return path.join(path.dirname(linkRoot()), 'artifacts.jsonl');
+}
+
+export function appendArtifactIndex(entry) {
+  try {
+    const file = artifactIndexFile();
+    mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    appendFileSync(file, `${JSON.stringify(entry)}\n`, { encoding: 'utf8', mode: 0o600 });
+  } catch {
+    // Capture must never interrupt the session.
+  }
 }
 
 const safeName = (value) => String(value).replace(/[^A-Za-z0-9_-]/g, '_') || 'session';
@@ -494,6 +509,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
   const agent = dependencies.agent || agentOf(input);
   const read = dependencies.readLink || readLink;
   const write = dependencies.writeLink || writeLink;
+  const appendIndex = dependencies.appendIndex || appendArtifactIndex;
   const tmux = dependencies.tmux || tmuxRun;
   const readText = dependencies.readText || ((file) => readFileSync(file, 'utf8'));
   const planIds = dependencies.planIds || hubPlanIds;
@@ -576,12 +592,43 @@ export function captureLink(input, event, cwd, dependencies = {}) {
       }
       const keys = acliJiraKeys(command, jiraProjects());
       if (keys.length) addJiraKeys(ensure(), keys, 'acli');
-    } else if (tool === 'Artifact') {
+    } else if (ARTIFACT_TOOL.test(tool)) {
       const url = ARTIFACT_URL.exec(responseText(input.tool_response))?.[0];
-      if (url && (toolInput.action || 'publish') === 'publish' && !toolInput.asset) {
-        const file = typeof toolInput.file_path === 'string' ? path.resolve(cwd, toolInput.file_path) : null;
-        const title = (file && readPage(file, readText).entry.title) || toolInput.title || url;
-        ensure().artifacts = pushNewest(record.artifacts, { url, title, path: file, at: nowIso() }, 'url');
+      const permitted = tool !== 'Artifact' || ((toolInput.action || 'publish') === 'publish' && !toolInput.asset);
+      if (ok && url && permitted) {
+        const kind = tool.split('__').at(-1);
+        let file = null;
+        let html = null;
+        if (tool === 'Artifact' && typeof toolInput.file_path === 'string') {
+          file = path.resolve(cwd, toolInput.file_path);
+        } else if (kind === 'publish_files' && Array.isArray(toolInput.files)) {
+          const selected = toolInput.files.find((item) => item?.as === 'index.html')
+            || toolInput.files.find((item) => /\.html?$/i.test(item?.as || item?.path || ''));
+          if (typeof selected?.path === 'string') file = path.resolve(cwd, selected.path);
+        } else if (kind === 'publish_version' && typeof toolInput.content === 'string') {
+          html = toolInput.content.slice(0, 65536);
+        }
+        if (file) html = readPage(file, readText).text;
+        const previous = record?.artifacts?.find((entry) => entry.url === url);
+        const title = String(PAGE_TITLE.exec(html || '')?.[1]?.replace(/\s+/g, ' ').trim()
+          || toolInput.title || previous?.title || url).slice(0, 200);
+        const current = ensure();
+        resolveLink(current);
+        const knownPlans = new Set(planIds());
+        const metaPlan = [...(html || '').matchAll(/<meta\s+name=["']agops-plan["']\s+content=["']([^"']+)["']/gi)]
+          .map((match) => match[1]).find((plan) => knownPlans.has(plan));
+        const metaTask = /<meta\s+name=["']agops-task["']\s+content=["']([^"']+)["']/i.exec(html || '')?.[1];
+        const tagged = Boolean(metaPlan);
+        const at = nowIso();
+        current.artifacts = pushNewest(current.artifacts, { url, title, path: file, at }, 'url');
+        try {
+          appendIndex({ url, title, plan: tagged ? metaPlan : current.plan,
+            task: tagged ? (metaTask || null) : current.task,
+            source: tagged ? 'meta' : (current.plan ? 'session' : null),
+            path: file, agent, session: sessionId, tool: kind, at });
+        } catch {
+          // Injected appenders must not interrupt capture either.
+        }
       }
     } else if (/^(?:Edit|Write|MultiEdit|apply_patch)$/.test(tool)) {
       for (const file of absoluteToolPaths(toolInput, cwd).filter((value) => /\.html?$/i.test(value))) {

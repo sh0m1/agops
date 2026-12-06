@@ -621,6 +621,13 @@ refreshes Jira. The result of an action shows above the next list and, for 3 sec
 tmux status line. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
 `ctrl-d`/`ctrl-u` and `ctrl-e`/`ctrl-y` scroll the colored preview. `NO_COLOR` turns color off.
 
+Press `d` or run `agops sessions docs` to list pages and Artifacts from completed plans and completed
+tasks in open plans. Cancelled plans stay hidden until you press `c` in the list. The hook records
+successful `Artifact` publishes and Artifact MCP `publish_version`, `publish_files`, and `edit_version`
+calls with an Artifact URL in `~/.local/state/agops/artifacts.jsonl`. `AGOPS_STATE_DIR` overrides
+the index directory. It finds the plan from a known `agops-plan` meta tag first, then the session's
+link. The index is never pruned. `agops sessions pick --dry-run` reports `docs_ms` for the docs load.
+
 The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no
 target), or on `sessions pick --pane P`. Below the panes, the group "Plans without a live pane"
 lists each open plan that no pane shows, by last activity, newest first, with the date; `j`/`k` skip the group line, and the preview of a plan

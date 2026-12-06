@@ -141,6 +141,7 @@ cannot be told apart and stay without a link.
 | Command | Use |
 |---|---|
 | `agops sessions list` | One line per agent pane. `--json` adds the full documents. |
+| `agops sessions docs [--plan P] [--limit N] [--cancelled]` | List pages and Artifacts from done work. |
 | `agops sessions show [TARGET]` | Details of one pane. `TARGET` is a pane id (`%21`), a target (`0:5`), or a session id. Default: this pane. |
 | `agops sessions pick [--pane P] [--dry-run]` | fzf list of agent panes and open plans with previews, for a tmux popup. The cursor starts on the pane under the popup, or on `--pane`. `--dry-run` builds the list without fzf and prints the time. |
 | `agops sessions link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P] [--agent claude\|codex --session ID]` | Link the pane to a plan, task, or Jira keys. A manual link wins over claims. `--clear` removes it. |
@@ -173,6 +174,7 @@ note, because there is no pane to jump to.
 | `L` | Link or clear plan, task, and Jira keys |
 | `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
+| `d` | Show docs from done work |
 | `r` | Refresh Jira now |
 | `/` or `i` | Search |
 | `ctrl-d` / `ctrl-u`, `ctrl-e` / `ctrl-y` | Scroll the preview by half a page or by one line |
@@ -188,6 +190,18 @@ message. One plan that fails does not stop the rest; the message says `Cancelled
 `; failed: <id>: <reason>` for each failure. `enter` and the other keys still act on the row under
 the cursor only. Marks clear when the list reloads.
 `D` is refused inside an agent session (`AGOPS_AGENT_SESSION`), the same as `agops plan cancel`.
+
+In the docs list:
+
+| Key | Action |
+|---|---|
+| `enter`, `l`, or `o` | Open the page or Artifact |
+| `y` | Copy the path or URL |
+| `n` | Open the plan note |
+| `c` | Show or hide cancelled plans |
+| `tab` | Mark rows |
+| `h`, `esc` | Back to the session list |
+| `q` | Close the picker |
 
 In the details, the right side keeps the lines of the preview and gets a cursor. The cursor
 stops on the lines that open something: the plan and task, the `cwd` line (the pane), Jira keys,

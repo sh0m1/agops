@@ -33,7 +33,7 @@ from .session_view import (
     render_table,
     set_labels,
 )
-from .sessions import record_session, resolve_model
+from .sessions import prune_links, prune_pages, record_session, resolve_model
 from .setup import install_skills, setup
 from .state import load_plan, load_state
 
@@ -125,6 +125,9 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
     sessions_link.add_argument("--agent", choices=["claude", "codex"])
     sessions_link.add_argument("--session", help="Agent session id, with --agent")
     sessions_commands.add_parser("labels", help="Set the @agops_link label on every agent pane")
+    sessions_commands.add_parser(
+        "prune", help="Remove old ended records and page rows whose file is missing"
+    )
     sessions_pick = sessions_commands.add_parser(
         "pick", help="fzf list of agent panes with previews; for a tmux popup"
     )
@@ -349,6 +352,11 @@ def sessions_command(hub: Hub, args: argparse.Namespace) -> Any:
         where = f" ({pane.pane})" if pane is not None else ""
         source = f" ({record['source']})" if record.get("source") else ""
         return f"{record['agent']} {record['session'][:8]}{where}: {label or 'no plan'}{source}"
+    if args.sessions_command == "prune":
+        result = {"records": prune_links(), "pages": prune_pages()}
+        if args.json:
+            return result
+        return f"Removed {result['records']} ended records and {result['pages']} page rows"
     if args.sessions_command == "labels":
         changed = set_labels(view.entries(), prune=True)
         return {"changed": changed} if args.json else None

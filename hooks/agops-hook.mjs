@@ -270,6 +270,9 @@ const TASK_COMMAND = /\bagops\b[^\n|;&]*?\btask\s+(?:claim|checkpoint|complete|h
 const PAGE_COMMAND = /\bagops\b[^\n|;&]*?\bpage\s+add\s+("[^"]+"|'[^']+'|\S+)([^\n|;&]*)/g;
 const ARTIFACT_TOOL = /^(?:Artifact|mcp__[\w-]*artifacts?__(?:publish_version|publish_files|edit_version))$/;
 const ARTIFACT_URL = /https:\/\/claude\.ai\/(?:code\/)?artifacts?\/[\w-]+/;
+// A path that still holds shell syntax, such as `$f` in a loop, is not a file name.
+const SHELL_SYNTAX = /[$`]/;
+const CLIP_LINE = /^[ \t]*`?clip[ \t]+(\/[^`\n]+?)`?[ \t]*$/gm;
 const PAGE_TITLE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const FAILED_RESPONSE = /\\?"ok\\?"\s*:\s*false|\\?"isError\\?"\s*:\s*true|(?:^|\\n|")agops: /;
 
@@ -337,6 +340,7 @@ export function newLink(agent, session) {
     sources: {},
     pages: [],
     artifacts: [],
+    files: [],
     jira: [],
     started_at: now,
     updated_at: now,
@@ -587,7 +591,12 @@ export function captureLink(input, event, cwd, dependencies = {}) {
         for (const match of command.matchAll(PAGE_COMMAND)) {
           const plan = unquote(/--plan[ =](\S+)/.exec(match[2])?.[1] || '');
           const task = /--task[ =](\S+)/.exec(match[2])?.[1];
-          if (known.has(plan)) addPage(shellPath(match[1], cwd), plan, task ? unquote(task) : null);
+          if (!known.has(plan)) continue;
+          const file = shellPath(match[1], cwd);
+          // A loop variable or an unexpanded `$W` gives no real path, and the hook cannot
+          // expand it; skip it and any path that is not a file.
+          if (SHELL_SYNTAX.test(file) || readPage(file, readText).text === null) continue;
+          addPage(file, plan, task ? unquote(task) : null);
         }
       }
       const keys = acliJiraKeys(command, jiraProjects());
@@ -620,7 +629,7 @@ export function captureLink(input, event, cwd, dependencies = {}) {
         const metaTask = /<meta\s+name=["']agops-task["']\s+content=["']([^"']+)["']/i.exec(html || '')?.[1];
         const tagged = Boolean(metaPlan);
         const at = nowIso();
-        current.artifacts = pushNewest(current.artifacts, { url, title, path: file, at }, 'url');
+        current.artifacts = pushNewest(current.artifacts, { url, title, path: file || previous?.path || null, at }, 'url');
         try {
           appendIndex({ url, title, plan: tagged ? metaPlan : current.plan,
             task: tagged ? (metaTask || null) : current.task,
@@ -634,6 +643,14 @@ export function captureLink(input, event, cwd, dependencies = {}) {
       for (const file of absoluteToolPaths(toolInput, cwd).filter((value) => /\.html?$/i.test(value))) {
         if (readPage(file, readText).text !== null) addPage(file, undefined, null);
       }
+    }
+  } else if (event === 'Stop') {
+    // A file the session hands over ends its reply with `clip <absolute path>`. Record each one
+    // that exists, however the session made it (a script, a heredoc or a Write).
+    for (const match of String(input.last_assistant_message || '').matchAll(CLIP_LINE)) {
+      const file = path.resolve(match[1].trim());
+      if (SHELL_SYNTAX.test(file) || readPage(file, readText).text === null) continue;
+      ensure().files = pushNewest(record.files, { path: file, title: path.basename(file), at: nowIso() }, 'path');
     }
   }
 

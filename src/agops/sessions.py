@@ -124,6 +124,7 @@ def new_link(agent: str, session: str) -> dict[str, Any]:
         "sources": {},
         "pages": [],
         "artifacts": [],
+        "files": [],
         "jira": [],
         "started_at": now,
         "updated_at": now,
@@ -317,3 +318,27 @@ def read_artifacts(path: Path | None = None) -> list[dict[str, Any]]:
             current.update({field: row.get(field) for field in ("plan", "task", "source")})
             priority[key] = rank
     return sorted(merged.values(), key=lambda row: row.get("at") or "", reverse=True)
+
+
+def broken_page(page: Any) -> bool:
+    """True for a page row that names no file: shell syntax such as `$f`, or a missing file."""
+    path = str(page.get("path") or "") if isinstance(page, dict) else ""
+    if not path or "$" in path or "`" in path:
+        return True
+    try:
+        return not Path(path).is_file()
+    except OSError:
+        return True
+
+
+def prune_pages() -> int:
+    """Remove page rows that name no file from every link record; return how many."""
+    removed = 0
+    for record in list_links():
+        pages = record.get("pages") or []
+        kept = [page for page in pages if not broken_page(page)]
+        if len(kept) != len(pages):
+            removed += len(pages) - len(kept)
+            record["pages"] = kept
+            write_link(record)
+    return removed

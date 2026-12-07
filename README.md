@@ -103,9 +103,10 @@ this checkout — for Claude Code in `~/.claude/settings.json` under `hooks`, fo
 ```
 
 Register it for `SessionStart`, `PostToolUse`, `Stop`, `SessionEnd`, and `UserPromptSubmit`.
-The `PostToolUse` matcher must include the agops tools and, for Claude, the `Artifact` tool:
+The `PostToolUse` matcher must include the agops tools and, for Claude, the `Artifact` tool and the
+artifacts MCP tools (`publish_files`, `publish_version`, `edit_version`):
 
-- Claude Code: `Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|Artifact|mcp__agops__.*`
+- Claude Code: `Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|Artifact|mcp__agops__.*|mcp__claude-artifacts__.*`
 - Codex: `Edit|Write|MultiEdit|NotebookEdit|apply_patch|Bash|mcp__agops__.*`
 
 The hook records task claims (`mcp__agops__*`), registered pages, and Artifact URLs for each agent

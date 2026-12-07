@@ -231,9 +231,9 @@ def merge_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     ordered = sorted(records, key=lambda record: str(record.get("updated_at") or ""))
     merged = dict(ordered[-1])
     sources: dict[str, Any] = {}
-    for kind in ("pages", "artifacts", "jira"):
+    for kind in ("pages", "artifacts", "files", "jira"):
         seen: dict[str, dict[str, Any]] = {}
-        identity = {"pages": "path", "artifacts": "url", "jira": "key"}[kind]
+        identity = {"pages": "path", "artifacts": "url", "files": "path", "jira": "key"}[kind]
         for record in ordered:
             for entry in record.get(kind) or []:
                 if isinstance(entry, dict) and entry.get(identity):
@@ -450,6 +450,7 @@ class SessionView:
             "guess": False,
             "pages": (record or {}).get("pages") or [],
             "artifacts": (record or {}).get("artifacts") or [],
+            "files": (record or {}).get("files") or [],
             "jira": (record or {}).get("jira") or [],
             "cancelled_plan": None,
         }
@@ -601,6 +602,7 @@ def plan_entry(info: PlanInfo) -> dict[str, Any]:
         "guess": False,
         "pages": [],
         "artifacts": [],
+        "files": [],
         "jira": [],
         "plan_title": info.title,
         "plan_status": info.status,
@@ -699,6 +701,18 @@ def todo_text(text: str, plan: str | None = None, width: int | None = TODO_WIDTH
 def newest_first(docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Plan docs sorted by modification date, newest first."""
     return sorted(docs, key=lambda doc: str(doc.get("modified") or ""), reverse=True)
+
+
+def pages_present(pages: list[dict[str, Any]]) -> list[tuple[dict[str, Any], bool]]:
+    """The session pages with a flag that the file exists; missing files come last."""
+    flagged = []
+    for page in pages:
+        try:
+            present = Path(str(page.get("path") or "")).is_file()
+        except OSError:
+            present = False
+        flagged.append((page, present))
+    return sorted(flagged, key=lambda item: not item[1])  # stable: newest first in each group
 
 
 def _painter(color: bool) -> Callable[[str, str], str]:
@@ -875,13 +889,15 @@ def detail_rows(
         rows.append((line, DetailItem("jira", key, key, tuple(full))))
     if entry.get("pages"):
         rows += heading("Pages (this session" + ("; plan cancelled)" if cancelled else ")"))
-    for page in entry.get("pages") or []:
+    for page, present in pages_present(entry.get("pages") or []):
         title = page.get("title") or Path(page["path"]).name
         added = str(page.get("at") or "")
         full = [label("page") + title, label("path") + _home(page["path"])]
         full += [label("added") + added] if added else []
+        full += [label("note") + paint("red", "the file is missing")] if not present else []
         full += ["", hint("enter opens the page; y copies the path")]
-        line = f"  {paint('muted', added[:10])}  {title}"
+        shown = title if present else paint("muted", f"{title} (missing)")
+        line = f"  {paint('muted', added[:10])}  {shown}"
         rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
     if entry.get("artifacts"):
         rows += heading("Artifacts" + (" (plan cancelled)" if cancelled else ""))
@@ -892,6 +908,18 @@ def detail_rows(
         full += ["", hint("enter opens the Artifact; y copies the URL")]
         line = "  " + "  ".join(part for part in (title, paint("url", url)) if part)
         rows.append((line, DetailItem("url", url, url, tuple(full))))
+    if entry.get("files"):
+        rows += heading("Files (this session)")
+    for file, present in pages_present(entry.get("files") or []):
+        title = file.get("title") or Path(file["path"]).name
+        added = str(file.get("at") or "")
+        full = [label("file") + title, label("path") + _home(file["path"])]
+        full += [label("added") + added] if added else []
+        full += [label("note") + paint("red", "the file is missing")] if not present else []
+        full += ["", hint("enter opens the file; y copies the path")]
+        shown = title if present else paint("muted", f"{title} (missing)")
+        line = f"  {paint('muted', added[:10])}  {shown}"
+        rows.append((line, DetailItem("path", file["path"], file["path"], tuple(full))))
     if entry.get("docs"):
         rows += heading("Plan docs")
     for doc in newest_first(entry.get("docs") or []):

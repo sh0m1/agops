@@ -1685,3 +1685,59 @@ def test_done_docs_joins_evidence_and_completed_tasks(
     ]
     assert docs[1]["cancelled"]
     assert docs[2]["url"] == "https://claude.ai/artifact/ev1"
+
+
+def test_missing_pages_are_marked_and_sorted_last(tmp_path: Path) -> None:
+    real = tmp_path / "real.html"
+    real.write_text("<title>Real</title>", encoding="utf-8")
+    pages = [
+        {"path": str(tmp_path / "gone.html"), "title": "Gone", "at": "2026-12-04T10:00:00Z"},
+        {"path": str(real), "title": "Real", "at": "2026-12-03T10:00:00Z"},
+    ]
+    entry = {"kind": "pane", "agent": "claude", "target": "0:1.1", "pane": "%1"}
+    entry |= {"cwd": str(tmp_path), "pages": pages}
+    lines = [line for line, _ in detail_rows(entry)]
+    real_line = next(i for i, line in enumerate(lines) if line.endswith("  Real"))
+    gone_line = next(i for i, line in enumerate(lines) if line.endswith("Gone (missing)"))
+    assert real_line < gone_line
+
+
+def test_prune_pages_drops_shell_variables_and_missing_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agops.sessions import prune_pages
+
+    monkeypatch.setenv("AGOPS_STATE_DIR", str(tmp_path / "state"))
+    real = tmp_path / "real.html"
+    real.write_text("<title>Real</title>", encoding="utf-8")
+    record = new_link("claude", "s-prune")
+    record["pages"] = [
+        {"path": str(tmp_path / "$f"), "title": "$f"},
+        {"path": str(tmp_path / "gone.html"), "title": "Gone"},
+        {"path": str(real), "title": "Real"},
+    ]
+    write_link(record)
+
+    assert prune_pages() == 2
+    assert [page["title"] for page in read_link("claude", "s-prune")["pages"]] == ["Real"]
+    assert prune_pages() == 0
+
+
+def test_session_files_have_their_own_section(tmp_path: Path) -> None:
+    kept = tmp_path / "pkg-B.md"
+    kept.write_text("# B", encoding="utf-8")
+    files = [
+        {"path": str(tmp_path / "gone.md"), "title": "gone.md", "at": "2026-12-07T10:00:00Z"},
+        {"path": str(kept), "title": "pkg-B.md", "at": "2026-12-06T10:00:00Z"},
+    ]
+    entry = {"kind": "pane", "agent": "claude", "target": "0:1.1", "pane": "%1"}
+    entry |= {"cwd": str(tmp_path), "files": files}
+    rows = detail_rows(entry)
+    lines = [line for line, _ in rows]
+    assert "Files (this session)" in lines
+    assert lines.index("Files (this session)") < next(
+        i for i, line in enumerate(lines) if line.endswith("  pkg-B.md")
+    )
+    assert lines[-1].endswith("gone.md (missing)")
+    item = next(item for line, item in rows if line.endswith("  pkg-B.md"))
+    assert item is not None and (item.kind, item.target) == ("path", str(kept))

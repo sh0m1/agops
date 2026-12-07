@@ -183,6 +183,35 @@ def tool(name: str, tool_input: dict, response: object = "", session: str = "s1"
     )
 
 
+def test_stop_records_files_named_on_clip_lines(tmp_path: Path) -> None:
+    message = "\n".join(
+        [
+            "Draft ready. Say go to create the issues.",
+            "",
+            "/tmp/pad/issues/pkg-B.md",
+            "clip /tmp/pad/issues/pkg-B.md",
+            "`clip /tmp/pad/notes.txt`",
+            "clip /tmp/pad/gone.md",
+            "clip /tmp/pad/$f",
+            "Run clip /tmp/pad/inline.md if you like.",
+        ]
+    )
+    result = run_capture(
+        [event("Stop", last_assistant_message=message), event("Stop", last_assistant_message="ok")],
+        tmp_path,
+        files={
+            "/tmp/pad/issues/pkg-B.md": "# B",
+            "/tmp/pad/notes.txt": "n",
+            "/tmp/pad/inline.md": "i",
+        },
+    )
+
+    assert result["changed"] == [True, False]
+    files = result["records"]["claude-s1"]["files"]
+    assert [entry["path"] for entry in files] == ["/tmp/pad/notes.txt", "/tmp/pad/issues/pkg-B.md"]
+    assert files[1]["title"] == "pkg-B.md"
+
+
 def test_capture_expands_the_home_folder_in_page_add_paths(tmp_path: Path) -> None:
     page = "<html><head><title>Home page</title></head></html>"
     home = str(tmp_path)
@@ -193,7 +222,11 @@ def test_capture_expands_the_home_folder_in_page_add_paths(tmp_path: Path) -> No
             tool("Bash", {"command": "agops page add '~/notes/c.html' --plan other-plan"}, "ok"),
         ],
         tmp_path,
-        files={f"{home}/notes/a.html": page, f"{home}/notes/b.html": page},
+        files={
+            f"{home}/notes/a.html": page,
+            f"{home}/notes/b.html": page,
+            "/work/~/notes/c.html": page,
+        },
     )
 
     paths = [entry["path"] for entry in result["records"]["claude-s1"]["pages"]]
@@ -202,6 +235,56 @@ def test_capture_expands_the_home_folder_in_page_add_paths(tmp_path: Path) -> No
     # A single-quoted `~` stays literal, as in the shell.
     assert "/work/~/notes/c.html" in paths
     assert all("/work/~/notes/a" not in path for path in paths)
+
+
+def test_capture_skips_shell_variables_and_missing_page_files(tmp_path: Path) -> None:
+    page = "<html><head><title>Real</title></head></html>"
+    result = run_capture(
+        [
+            tool(
+                "Bash", {"command": 'for f in a b; do agops page add "$f" --plan other-plan; done'}
+            ),
+            tool("Bash", {"command": "agops page add ${f%%:*} --plan other-plan"}),
+            tool("Bash", {"command": 'agops page add "$W/x.html" --plan other-plan'}),
+            tool("Bash", {"command": "agops page add gone.html --plan other-plan"}),
+            tool("Bash", {"command": "agops page add real.html --plan other-plan"}),
+        ],
+        tmp_path,
+        files={"/work/real.html": page},
+    )
+
+    assert result["changed"] == [False, False, False, False, True]
+    pages = result["records"]["claude-s1"]["pages"]
+    assert [entry["path"] for entry in pages] == ["/work/real.html"]
+
+
+def test_capture_records_artifacts_mcp_publishes(tmp_path: Path) -> None:
+    page = "<html><head><title>Pilot</title></head></html>"
+    url = "https://claude.ai/artifact/pilot-1"
+    response = [{"type": "text", "text": json.dumps({"url": url, "version": "1-a"})}]
+    result = run_capture(
+        [
+            tool(
+                "mcp__claude-artifacts__publish_files",
+                {"title": "Pilot", "files": [{"as": "index.html", "path": "/work/pilot.html"}]},
+                response,
+            ),
+            tool("mcp__claude-artifacts__edit_version", {"slug": "x", "edits": []}, response),
+            tool(
+                "mcp__claude-artifacts__publish_version",
+                {"content": "<html>"},
+                [{"type": "text", "text": '{"isError": true}'}],
+            ),
+        ],
+        tmp_path,
+        files={"/work/pilot.html": page},
+    )
+
+    assert result["changed"] == [True, True, False]
+    artifacts = result["records"]["claude-s1"]["artifacts"]
+    assert len(artifacts) == 1
+    assert (artifacts[0]["url"], artifacts[0]["title"]) == (url, "Pilot")
+    assert artifacts[0]["path"] == "/work/pilot.html"
 
 
 def test_capture_records_claims_pages_artifacts_and_jira_keys(tmp_path: Path) -> None:

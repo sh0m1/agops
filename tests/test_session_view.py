@@ -757,6 +757,13 @@ def _binds(argv: list[str]) -> list[str]:
     return [argv[i + 1] for i, arg in enumerate(argv) if arg == "--bind"]
 
 
+def _detail_position(lines: str, key: int) -> str:
+    position = next(
+        index for index, row in enumerate(lines.splitlines()[3:], 1) if row.startswith(f"{key}\t")
+    )
+    return f"load:pos({position})"
+
+
 def test_l_goes_into_the_details_and_rows_open_their_targets(
     hub: Hub, pick_env: list[list[str]]
 ) -> None:
@@ -768,10 +775,10 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     opener = Recorder()
     fzf = FakeFzf(
         (0, "details\n%3\tx\n"),  # l on the Codex pane
-        (0, "open\n4\tx\n"),  # o on the page row
-        (0, "\n3\tx\n5\tx\n"),  # enter with the Jira and Artifact rows marked
+        (0, "open\n5\tx\n"),  # o on the page row
+        (0, "\n4\tx\n6\tx\n"),  # enter with the Jira and Artifact rows marked
         (0, "open\n0\tx\n1\tx\n"),  # the plan and task rows share one note
-        (0, "back\n2\tx\n"),  # h
+        (0, "back\n3\tx\n"),  # h
         (0, "open-link\n%3\tx\n"),  # J opens Jira on a pane without a saved URL
         (0, "PLATFORM-7\tx\n"),
         (0, "note\n%3\tx\n"),
@@ -798,19 +805,18 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     rows = lines.splitlines()
     assert [row.split("\t", 1)[1] for row in rows] == fzf.previews[0]["%3"].splitlines()
     assert rows[0] == "-\t\x1b[1;38;2;205;214;244mfixing things\x1b[0m"
-    # plan, its title, task, its title, source, cwd
-    assert [row.split("\t", 1)[0] for row in rows[3:9]] == [
-        "0", "s:down:up", "1", "s:down+down:up", "s:down:up+up", "2",
-    ]  # fmt: skip
-    assert [row.split("\t", 1)[0] for row in rows if row[0].isdigit()] == list("012345")
+    selectable = [row for row in rows if row[0].isdigit()]
+    assert [row.split("\t", 1)[0] for row in selectable] == list("0123456")
+    assert "first  [current]  First task" in plain(selectable[1])
+    assert "second  Second task" in plain(selectable[2])
     assert "PLATFORM-7    Open  Rotate cache" in plain(lines)
-    selected = plain(fzf.previews[1]["4"])
+    selected = plain(fzf.previews[1]["5"])
     assert "▌ 0:2.1  codex" in selected and "  0:1.1  claude" in selected
     assert "Selected" in selected and "path     /w/p.html" in selected
-    assert "url      https://example.atlassian.net/browse/PLATFORM-7" in plain(fzf.previews[1]["3"])
+    assert "url      https://example.atlassian.net/browse/PLATFORM-7" in plain(fzf.previews[1]["4"])
     assert plain(fzf.previews[1]["sessions"]) in selected  # for a row that opens nothing
-    assert "load:pos(12)" in _binds(fzf.calls[2][0])  # the cursor stays on the opened row
-    assert "load:pos(9)" in _binds(fzf.calls[3][0])
+    assert _detail_position(lines, 5) in _binds(fzf.calls[2][0])  # stays on the opened row
+    assert _detail_position(lines, 4) in _binds(fzf.calls[3][0])
     assert "load:pos(1)" in _binds(fzf.calls[4][0])
     assert "load:pos(2)" in _binds(fzf.calls[5][0])  # h is back on the codex pane
     assert pick_env == []  # the cached entry is fresh
@@ -829,11 +835,11 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     tmux = FakeTmux()
     fzf = FakeFzf(
         (0, "details\n%3\tx\n"),
-        (0, "copy\n4\tx\n"),
-        (0, "copy\n3\tx\n5\tx\n"),
-        (0, "copy\n2\tx\n"),  # the cwd row copies the folder
+        (0, "copy\n5\tx\n"),
+        (0, "copy\n4\tx\n6\tx\n"),
+        (0, "copy\n3\tx\n"),  # the cwd row copies the folder
         (0, "open\ns:down:up\tx\n"),  # a row that opens nothing, in a filtered list
-        (0, "quit\n5\tx\n"),
+        (0, "quit\n6\tx\n"),
     )
     assert Picker(hub, runner=tmux, fzf_runner=fzf, copy_runner=copier).run() == 0
     assert len(fzf.calls) == 6  # q closed the popup, not only the details
@@ -844,7 +850,8 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     # the details show the message above the rows of the next list
     argv = fzf.calls[2][0]
     assert plain(argv[argv.index("--header") + 1]) == "Copied /w/p.html"
-    assert "load:pos(6)" in _binds(fzf.calls[4][0]) and "load:pos(6)" in _binds(fzf.calls[5][0])
+    for call in fzf.calls[4:6]:
+        assert _detail_position(fzf.calls[1][1], 3) in _binds(call[0])
     assert not any(call[1] == "switch-client" for call in tmux.calls)
 
     fzf = FakeFzf((0, "details\n%3\tx\n"), (130, ""), (130, ""))
@@ -852,7 +859,7 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     assert len(fzf.calls) == 3 and "load:pos(2)" in _binds(fzf.calls[2][0])
 
     tmux = FakeTmux()
-    fzf = FakeFzf((0, "details\n%3\tx\n"), (0, "\n2\tx\n"))
+    fzf = FakeFzf((0, "details\n%3\tx\n"), (0, "\n3\tx\n"))
     assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
     assert ["tmux", "switch-client", "-t", "%3"] in tmux.calls
 
@@ -995,7 +1002,7 @@ def test_shift_l_saves_urls_and_j_opens_the_latest_after_reopening(
     assert issue in plain(fzf.calls[3][1])
 
 
-def test_picker_prs_include_task_evidence_and_linked_todos(
+def test_picker_shares_plan_overview_for_standalone_and_linked_rows(
     hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     record = _codex_record()
@@ -1003,8 +1010,13 @@ def test_picker_prs_include_task_evidence_and_linked_todos(
     write_link(record)
     state = load_state(hub.root)
     state.plans["shared-plan"].tasks.update(
-        first=TaskState(evidence=["https://github.com/example/repo/pull/42"]),
-        second=TaskState(evidence=["https://github.com/example/repo/pull/43"]),
+        first=TaskState(
+            status="claimed",
+            owner="codex",
+            lease_until=(datetime.now(UTC) + timedelta(days=1)).isoformat(),
+            evidence=["https://github.com/example/repo/pull/42"],
+        ),
+        second=TaskState(status="completed", evidence=["https://github.com/example/repo/pull/43"]),
     )
     monkeypatch.setattr("agops.session_view.load_state", lambda _: state)
     todos = parse_todos(
@@ -1022,16 +1034,33 @@ def test_picker_prs_include_task_evidence_and_linked_todos(
     view = SessionView(hub, runner=FakeTmux())
     _, codex = view.entries()
     plan = plan_entry(view.plans["shared-plan"])
-    view.enrich([codex, plan])
+    view.enrich([codex, plan], overview=True)
+    for field in ("tasks", "plan_progress", "last_activity", "created", "docs", "todos"):
+        assert codex[field] == plan[field]
+    assert codex["tasks"] is plan["tasks"]
+    assert codex["plan_progress"] == "1/2 tasks done"
     mentions = view.pull_mentions["%3"]
     assert {(ref.ref.label, ref.source, ref.linked) for ref in mentions} == {
         ("example/repo#42", "saved link", True),
         ("example/repo#42", "task evidence", True),
+        ("example/repo#43", "task evidence", True),
         ("example/repo#55", "todo", False),
         ("other/changes#10", "todo", True),
     }
-    assert any(ref.ref.number == "43" for ref in view.pull_mentions[plan["pane"]])
+    plan_mentions = view.pull_mentions[plan["pane"]]
+    assert plan_mentions == [ref for ref in mentions if ref.source != "saved link"]
     rows = detail_rows(codex, pr_mentions=mentions)
+    plan_rows = detail_rows(plan, pr_mentions=plan_mentions)
+    for preview in (rows, plan_rows):
+        assert any("1/2 tasks done" in text for text, _ in preview)
+        assert any("example/repo#43" in text for text, _ in preview)
+    assert [item.copy for _, item in rows if item and item.copy == "shared-plan/first"] == [
+        "shared-plan/first"
+    ]
+    assert any("[current]" in text for text, _ in rows)
+    assert not any("[current]" in text for text, _ in plan_rows)
+    assert any(item and item.kind == "pane" for _, item in rows)
+    assert not any(item and item.kind == "pane" for _, item in plan_rows)
     linked = [item for _, item in rows if item and item.target == record["urls"][0]["url"]]
     assert len(linked) == 1
     assert linked[0].copy == linked[0].target
@@ -1303,7 +1332,8 @@ def test_plans_without_a_pane_follow_a_group_line_that_j_and_k_skip(
     assert f"k:up+transform:{skip_script('up')}" in _binds(argv)
     assert argv[argv.index("--preview") + 1].endswith(".txt 2>/dev/null")
     preview = plain(fzf.previews[0]["plan-second-plan"]).splitlines()
-    assert preview[:2] == ["Second plan", "plan · active · 0/2 tasks done"]
+    assert preview[:2] == ["Second plan", "plan · active"]
+    assert "plan     second-plan  [active]  0/2 tasks done" in preview
     assert any(line.startswith("Tasks ─") for line in preview)
     assert "  ready     first  First task" in preview
     assert not any(line.startswith("cwd") for line in preview)

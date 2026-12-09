@@ -553,17 +553,20 @@ class SessionView:
         return [self.entry(pane, match_record(pane, records)) for pane in panes]
 
     def enrich(
-        self, entries: list[dict[str, Any]], *, cache_docs: bool = False
+        self, entries: list[dict[str, Any]], *, cache_docs: bool = False, overview: bool = False
     ) -> list[dict[str, Any]]:
         """Add task state, plan docs and linked todos; read-only, once per plan."""
         from .notes import NotesBridge
 
-        plan_ids = [entry["plan"] for entry in entries if entry.get("plan")]
-        if not plan_ids:
+        by_plan: dict[str, list[dict[str, Any]]] = {}
+        for entry in entries:
+            if plan_id := entry.get("plan"):
+                by_plan.setdefault(plan_id, []).append(entry)
+        if not by_plan:
             return entries
         bridge = NotesBridge(self.hub)
         try:
-            docs = bridge.plan_docs(plan_ids, cache=cache_docs)
+            docs = bridge.plan_docs(by_plan, cache=cache_docs)
         except (OSError, ValueError):
             docs = {}
         try:
@@ -575,19 +578,13 @@ class SessionView:
             projects = jira_settings()["projects"]
         except (OSError, ValueError):
             projects = []
-        for entry in entries:
-            plan_id = entry.get("plan")
-            if not plan_id:
-                continue
+        for plan_id, linked_entries in by_plan.items():
             plan_state = state.plans.get(plan_id) or PlanState(plan_id)
-            task_id = entry.get("task")
-            task = plan_state.tasks.get(task_id or "")
-            entry["task_status"] = task.status if task else None
-            entry["task_owner"] = task.owner if task else None
             info = self.plans.get(plan_id)
-            if entry.get("kind") == "plan" and info is not None:
-                entry["tasks"] = plan_tasks(info, plan_state)
-            entry["docs"] = [
+            tasks = plan_tasks(info, plan_state) if info else []
+            completed = sum(task["status"] == "completed" for task in tasks)
+            progress = f"{completed}/{len(tasks)} tasks done"
+            plan_docs = [
                 {
                     "kind": doc["kind"],
                     "title": doc["title"],
@@ -600,32 +597,39 @@ class SessionView:
                 for doc in docs.get(plan_id, [])[:DOC_LIMIT]
             ]
             items = todos.for_plan(plan_id) if todos is not None else []
-            tasks = [
-                task_state for key, task_state in plan_state.tasks.items()
-                if not task_id or key == task_id
-            ]
-            refs = self.pull_mentions.setdefault(entry["pane"], [])
-            refs.extend(pull_requests.mentions(
-                (evidence for task_state in tasks for evidence in task_state.evidence),
-                "task evidence", self.github_alias,
-            ))
             linked_todos = todos.for_plan(plan_id, state=None) if todos is not None else []
-            refs.extend(pull_requests.mentions(
-                (item.text for item in linked_todos), "todo", self.github_alias,
-            ))
-            entry["jira"] = plan_jira(
-                entry.get("jira") or [],
-                jira_cache.extract_keys(
-                    [info.title, *info.tasks.values()] if info else [], projects
-                ),
-                jira_cache.extract_keys([item.text for item in items], projects),
+            evidence = pull_requests.mentions(
+                (text for task in plan_state.tasks.values() for text in task.evidence),
+                "task evidence", self.github_alias,
             )
-            entry["todos"] = [
+            todo_refs = pull_requests.mentions(
+                (item.text for item in linked_todos), "todo", self.github_alias,
+            )
+            plan_keys = jira_cache.extract_keys(
+                [info.title, *info.tasks.values()] if info else [], projects
+            )
+            todo_keys = jira_cache.extract_keys([item.text for item in items], projects)
+            plan_todos = [
                 {"text": item.text, "date": item.date, "line": item.line}
                 for item in sorted(items, key=lambda item: item.date or "", reverse=True)[
                     :TODO_LIMIT
                 ]
             ]
+            for entry in linked_entries:
+                task = plan_state.tasks.get(entry.get("task") or "")
+                entry["task_status"] = task.status if task else None
+                entry["task_owner"] = task.owner if task else None
+                if overview and info is not None:
+                    entry.update(
+                        tasks=tasks, plan_progress=progress,
+                        last_activity=info.last_activity, created=info.created,
+                    )
+                elif entry.get("kind") == "plan" and info is not None:
+                    entry["tasks"] = tasks
+                entry["docs"] = plan_docs
+                entry["todos"] = plan_todos
+                entry["jira"] = plan_jira(entry.get("jira") or [], plan_keys, todo_keys)
+                self.pull_mentions.setdefault(entry["pane"], []).extend([*evidence, *todo_refs])
         return entries
 
     def find(self, query: str, entries: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -793,11 +797,12 @@ def pane_heading(entry: dict[str, Any], color: bool = False) -> list[str]:
     """
     paint = _painter(color)
     if entry.get("kind") == "plan":
-        tasks = entry.get("tasks") or []
-        done = sum(task["status"] == "completed" for task in tasks)
         status = entry.get("plan_status") or ""
         meta = [paint("plan", "plan"), paint(status_style(status), status)]
-        meta.append(paint("muted", f"{done}/{len(tasks)} tasks done"))
+        if "plan_progress" not in entry:
+            tasks = entry.get("tasks") or []
+            done = sum(task["status"] == "completed" for task in tasks)
+            meta.append(paint("muted", f"{done}/{len(tasks)} tasks done"))
         return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
     meta = [paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])]
     meta += [paint("muted", part) for part in (entry["target"], entry["pane"])]
@@ -862,22 +867,32 @@ def detail_rows(
         line = label("plan") + paint("plan", plan)
         if entry.get("plan_status"):
             line += "  " + state(entry["plan_status"])
-        if entry.get("kind") == "plan":
+        progress = entry.get("plan_progress")
+        if progress:
+            line += "  " + hint(progress)
+        when = []
+        if progress or entry.get("kind") == "plan":
             active, made = local_time(entry.get("last_activity")), local_time(entry.get("created"))
             when = [f"Last activity: {active:%Y-%m-%d %H:%M}"] if active else []
             when += [f"Created: {made:%Y-%m-%d}"] if made else []
-            if when:
-                line += "  " + paint("muted", "  ".join(when))
+            if when and not progress:
+                line += "  " + hint("  ".join(when))
         if entry.get("guess"):
             line += "  " + paint("yellow", f"(guess from {entry['source']})")
         title = entry.get("plan_title") or ""
         full = [line, *([label("title") + title] if title else [])]
+        if progress and when:
+            full.extend(hint(text) for text in when)
         shown_source = entry.get("source") and not entry.get("guess")
         full += [label("source") + entry["source"]] if shown_source else []
         rows.append((line, DetailItem("note", plan, plan, (*full, "", note_hint))))
         if title:
             rows.append((" " * 9 + paint("sub", title), None))
-        if entry.get("task"):
+        if progress and when:
+            rows.extend((" " * 9 + hint(text), None) for text in when)
+        if entry.get("task") and not any(
+            task["id"] == entry["task"] for task in entry.get("tasks") or []
+        ):
             line = label("task") + paint("task", entry["task"])
             status = entry.get("task_status") or ""
             owner = f" by {entry['task_owner']}" if entry.get("task_owner") else ""
@@ -905,12 +920,16 @@ def detail_rows(
     for task in entry.get("tasks") or []:
         status = task["status"]
         owner = f" by {task['owner']}" if task.get("owner") else ""
+        current = task["id"] == entry.get("task")
+        marker = "  " + paint("yellow", "[current]") if current else ""
         line = (
             f"  {paint(status_style(status), f'{status:<9}')} "
-            f"{paint('task', task['id'])}  {task['title']}"
+            f"{paint('task', task['id'])}{marker}  {task['title']}"
         )
         full = [label("task") + paint("task", task["id"]), label("title") + task["title"]]
         full += [label("status") + state(status + owner, status_style(status))]
+        if current:
+            full += [label("session") + "Current task"]
         full += ["", note_hint]
         copy = f"{plan}/{task['id']}"
         rows.append((line, DetailItem("note", str(plan), copy, tuple(full))))
@@ -1708,7 +1727,7 @@ class Picker:
         self.panes = {pane.pane: pane for pane in panes}
         entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
         plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
-        self.view.enrich([*entries, *plans], cache_docs=True)
+        self.view.enrich([*entries, *plans], cache_docs=True, overview=True)
         self.entries, self.plan_rows = entries, plans
         self.rows = [*entries, *([None, *plans] if plans else [])]
         set_labels(self.entries, self.runner, prune=True)

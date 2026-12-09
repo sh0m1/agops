@@ -653,7 +653,9 @@ The picker checks the configured document folders each time it opens. It caches 
 unchanged documents locally and reads new or changed files from their sources.
 
 **Pull requests** shows the PR for the pane's current branch, saved PR URLs, and PRs referenced
-by the linked task or plan. The picker checks GitHub in the background through `gh`.
+by any task or todo in the plan. Both standalone plans and linked sessions show the full task
+list and progress. The session's task is marked `[current]`. The picker checks GitHub in the
+background through `gh`.
 It verifies shorthand such as `owner/repo#42` before showing it as a pull request.
 Use Enter to open a PR or `y` to copy its URL.
 

@@ -444,7 +444,7 @@ def file_link(file: str, label: str | None = None, anchor: str | None = None) ->
 
 
 def heading_link(file: str, item: TodoItem) -> str:
-    """`[[Todo/ALL#Platform|ALL › Platform › #egress #stockholm]]` for an item."""
+    """`[[Todo/ALL#Writing|ALL › Writing › #release #docs]]` for an item."""
     stem = posixpath.basename(file.removesuffix(".md"))
     path = [*item.headings, *([item.group] if item.group else [])]
     label = _plain(" › ".join([stem, *path]))

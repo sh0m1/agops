@@ -1783,13 +1783,13 @@ def test_todo_page_links_are_relinked_from_the_plan_note(
 
 def test_primary_topic_prefers_the_title_then_the_most_projects() -> None:
     rules = {
-        "airflow": {"projects": ["*airflow*"], "keywords": ["airflow"]},
-        "networking": {"projects": ["*-nlb", "*-vpc"], "keywords": ["network"]},
-        "ciam": {"projects": ["*auth0*"], "keywords": ["oauth"]},
+        "search": {"projects": ["*search*"], "keywords": ["search"]},
+        "publishing": {"projects": ["*-html", "*-pdf"], "keywords": ["export"]},
+        "reader": {"projects": ["*reader*"], "keywords": ["reader"]},
     }
-    assert _primary_topic(rules, ["x-auth0", "x-nlb", "x-vpc"], "Harden ingress") == "networking"
-    assert _primary_topic(rules, ["x-auth0", "y-auth0"], "Airflow delegation") == "airflow"
-    assert _primary_topic(rules, ["x-auth0", "x-nlb"], "Ingress") == "networking"  # config order
+    assert _primary_topic(rules, ["x-reader", "x-html", "x-pdf"], "Adjust spacing") == "publishing"
+    assert _primary_topic(rules, ["x-reader", "y-reader"], "Search indexing") == "search"
+    assert _primary_topic(rules, ["x-reader", "x-html"], "Adjust spacing") == "publishing"
     assert _primary_topic(rules, [], "Write the docs") is None
 
 
@@ -2017,7 +2017,7 @@ def test_page_add_keeps_previous_copy_on_encoding_error(
     bridge, _ = _pages_vault(hub, tmp_path)
     source = tmp_path / "flow.html"
     source.write_text("<p>Earlier version</p>", encoding="utf-8")
-    result = bridge.add_page(source, "shared-plan", title="Airflow – draft", name="flow")
+    result = bridge.add_page(source, "shared-plan", title="Reader – draft", name="flow")
     stored = Path(result["page"])
     mirrored = Path(result["vault_path"])
     previous = stored.read_bytes()

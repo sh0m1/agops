@@ -128,6 +128,15 @@ state is kept.
 
 ## tmux session overview
 
+Open the picker with `agops sessions pick` inside tmux. The left pane lists live Claude Code
+and Codex sessions, followed by open plans without a live pane. The right pane shows the
+selected plan's progress, tasks, and pull requests. A linked session marks its task as
+`[current]` and adds its branch PR and session links.
+
+![The two-pane session picker with a linked demo session, a standalone plan, and a draft pull request on the right.](docs/session-picker.png)
+
+*The picker with synthetic sessions, plans, and pull requests.*
+
 `agops sessions` shows every Claude and Codex pane in tmux with its plan, task, Jira keys, pages,
 and Artifacts. The hook (see above) captures the data per agent session. It also marks each agent
 pane with the tmux pane option `@agops_link_session` (`claude:<id>` or `codex:<id>`), and the picker
@@ -148,8 +157,8 @@ cannot be told apart and stay without a link.
 | `agops sessions link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P] [--agent claude\|codex --session ID]` | Link the pane to a plan, task, or Jira keys. A manual link wins over claims. `--clear` removes it. |
 | `agops sessions labels` | Set the `@agops_link` pane option on every agent pane. |
 
-`agops setup` does not edit `~/.tmux.conf`. Add the `bind a` line yourself (needs tmux 3.3 or
-later for `-T`):
+Install `tmux` and `fzf`. Optional integrations use `gh` for pull requests and `acli` for Jira.
+For a popup on `prefix a`, add this binding to `~/.tmux.conf` (tmux 3.3 or later):
 
 ```tmux
 bind a display-popup -E -w 90% -h 85% -T " agent sessions " "agops sessions pick"
@@ -162,8 +171,7 @@ second `esc` clears the filter, and a third `esc` (or `q`) closes the picker.
 The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
 is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
 pane" lists each open plan that no pane shows, by last activity, newest first, with the date. `j` and `k` skip the group line.
-Standalone plans and linked sessions show the same plan progress, tasks, and plan PRs.
-The task linked to the session is marked `[current]`. On a plan row, `enter` opens the plan note.
+On a plan row, `enter` opens the plan note.
 
 | Key | Action |
 |---|---|
@@ -176,7 +184,7 @@ The task linked to the session is marked `[current]`. On a plan row, `enter` ope
 | `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `d` | Show docs from done work |
-| `r` | Refresh Jira now |
+| `r` | Refresh Jira and pull requests |
 | `/` or `i` | Search |
 | `ctrl-d` / `ctrl-u`, `ctrl-e` / `ctrl-y` | Scroll the preview by half a page or by one line |
 | `esc`, `q` | Back, close |
@@ -225,8 +233,8 @@ the branch and fill in titles and states. Press `r` to refresh these results and
 | `h`, `esc` | Back to the session list, on the same pane |
 | `q` | Close the picker |
 
-The preview uses color. `agops sessions show` also uses color when it writes to a terminal. Set
-`NO_COLOR` to turn color off.
+Set `NO_COLOR` to turn off picker colors. See the [session picker guide](docs/guide.md#tmux-session-overview)
+for details on searching, marking rows, and opening completed work.
 
 To show the link in the pane border, append `#{?@agops_link, · #{qh:@agops_link},}` to your pane
 label format. Refresh the label when a pane gets focus:
@@ -236,9 +244,9 @@ set -g focus-events on
 set-hook -g pane-focus-in 'run-shell -b "agops sessions labels >/dev/null 2>&1"'
 ```
 
-Jira status comes from a cache in `~/.cache/agops/jira`. An entry expires after 15 minutes. The
-picker reads the cache and refreshes it in the background through `acli`, so it never waits for
-Jira. If `acli` is missing or logged out, the preview shows a short hint. Set the Jira site and
+Jira status comes from a cache in `~/.cache/agops/jira`. When the picker opens, it refreshes
+entries older than 15 minutes in the background through `acli`. If `acli` is missing or logged
+out, the preview shows a short hint. Set the Jira site and
 project keys in the profile (`~/.config/agops/config.json`):
 
 ```json
@@ -480,7 +488,7 @@ again.
 path is relative to the folder with `.obsidian`). It is the only file outside the notes folder
 that agops reads, and agops never writes it or stores its text: the sidecar keeps only counts, a
 hash, and first-seen dates keyed by hashes of the item text. An item links a plan with a bare wikilink such as `[[network-isolation]]`, and a link on a
-heading, a tag-only group line (`#egress #stockholm`), a label line or a parent item applies to
+heading, a tag-only group line (`#release #docs`), a label line or a parent item applies to
 the items below it; the nearest link wins. Each item has a date: the first date in its source
 link (a dated meeting note or a `Team weekly#2026-10-05` section), else its parent's, else its
 heading's, else the day agops first saw it. Each plan note then gets a `## Todos` section after

@@ -619,7 +619,7 @@ Press `l` or `o` to move into the details on the right.
 `n` opens the plan note in Obsidian, and `L` also links plans, tasks, and Jira keys. `tab` (or `shift-tab`) marks or
 unmarks a row and moves on, `D` cancels the plans of the marked rows (or the row under the cursor when none is
 marked; after a confirm list that starts on `keep`: press `j`, then `enter`), and `r`
-refreshes Jira. The result of an action shows above the next list and, for 3 seconds, in the
+refreshes Jira and pull requests. The result of an action shows above the next list and, for 3 seconds, in the
 tmux status line. `/` or `i` starts a search; `esc` goes back one step (search, filter, close) and `q` closes.
 `ctrl-d`/`ctrl-u` and `ctrl-e`/`ctrl-y` scroll the colored preview. `NO_COLOR` turns color off.
 

@@ -71,6 +71,18 @@ class PaneList:
         indices = range(len(self.visible) - 1, -1, -1) if last else range(len(self.visible))
         self.cursor = next((index for index in indices if self.visible[index].key), 0)
 
+    def page(self, distance: int) -> None:
+        choices = [index for index, row in enumerate(self.visible) if row.key is not None]
+        if not choices:
+            return
+        target = self.cursor + distance
+        if distance > 0:
+            self.cursor = next((index for index in choices if index >= target), choices[-1])
+        else:
+            self.cursor = next(
+                (index for index in reversed(choices) if index <= target), choices[0]
+            )
+
     def mark(self, direction: int) -> None:
         if self.key:
             self.marks.symmetric_difference_update([self.key])
@@ -101,6 +113,7 @@ class PickerScreen:
         self.heading: list[str] = []
         self.lookup = lookup
         self.pr_result: Result | None = None
+        self.folded_plans: set[str] = set()
         self.reload_rows(selected)
 
     @property
@@ -163,6 +176,7 @@ class PickerScreen:
                 site=site,
                 pr_mentions=refs,
                 pr_result=self.pr_result,
+                tasks_folded=entry.get("plan") in self.folded_plans,
             )
             for text, item in rows:
                 key = None
@@ -176,6 +190,48 @@ class PickerScreen:
         self.filter_rows(self.right, selected)
         if selected and self.right.key == selected:
             self.right.top = max(0, self.right.top + self.right.cursor - previous_cursor)
+
+    def toggle_tasks(self) -> None:
+        entry = self.entries.get(self.left.key)
+        if not entry or not entry.get("tasks") or not (plan := entry.get("plan")):
+            return
+        pane = self.right
+        selection = self.items.get(pane.key)
+        fallback = None
+        if plan in self.folded_plans:
+            self.folded_plans.remove(plan)
+        else:
+            self.folded_plans.add(plan)
+            if selection and selection.section == "tasks":
+                nearby = [
+                    *pane.visible[pane.cursor + 1 :], *reversed(pane.visible[: pane.cursor])
+                ]
+                fallback = next(
+                    (
+                        row.key for row in nearby
+                        if row.key and self.items[row.key].section != "tasks"
+                    ),
+                    None,
+                )
+        self.load_details(keep=True, new_selection=False)
+        if fallback:
+            pane.show(pane.visible, fallback)
+
+    def jump_details(self, key: str) -> None:
+        starts: dict[str, int] = {}
+        for index, row in enumerate(self.right.visible):
+            if row.key:
+                starts.setdefault(self.items[row.key].section, index)
+        if key == "p":
+            if "pulls" in starts:
+                self.right.cursor = starts["pulls"]
+            else:
+                self.picker.notify("No visible pull requests")
+        elif current := self.items.get(self.right.key):
+            sections = list(starts)
+            target = sections.index(current.section) + (1 if key == "]" else -1)
+            if 0 <= target < len(sections):
+                self.right.cursor = starts[sections[target]]
 
     def poll_prs(self) -> bool:
         if self.lookup is None or (result := self.lookup.poll()) is None:
@@ -218,13 +274,17 @@ class PickerScreen:
         elif key == "\x1b" and pane.query:
             pane.query = ""
             self.filter_rows(pane, previous)
+        elif self.right_focused and key == "t":
+            self.toggle_tasks()
+        elif self.right_focused and key in ("[", "]", "p"):
+            self.jump_details(key)
         elif key in ("\x04", "\x15", "\x05", "\x19"):
             direction = 1 if key in ("\x04", "\x05") else -1
             half = key in ("\x04", "\x15")
             if not self.right_focused:
                 self.right.top += direction * (max(1, self.height // 2) if half else 1)
             elif half:
-                pane.move(direction * max(1, self.height // 2))
+                pane.page(direction * max(1, self.height // 2))
             else:
                 self.selected_top += direction
         else:
@@ -363,7 +423,8 @@ class PickerScreen:
         if message:
             write_line(window, height - 2, 0, width - 1, message, accent)
         hints = (
-            "h back  j/k move  enter open  y copy  / search  q quit"
+            "h back  j/k move  t tasks  ^D/^U page  [/] section  p PRs  "
+            "enter open  y copy  / search  q quit"
             if self.right_focused
             else "l details  j/k move  J open link  L add link  / search  q quit"
         )

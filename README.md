@@ -225,7 +225,11 @@ the branch and fill in titles and states. Press `r` to refresh these results and
 
 | Key | Action |
 |---|---|
-| `j` / `k`, `g` / `G` | Move between the rows |
+| `j` / `k`, `g` / `G` | Move between rows or jump to the first or last row |
+| `t` | Fold or unfold the plan's task list |
+| `ctrl-d` / `ctrl-u` | Jump down or up by half a pane |
+| `[` / `]` | Jump to the previous or next visible section |
+| `p` | Jump to the first visible pull request |
 | `enter` or `o` | Open the selected row |
 | `tab` | Mark rows, so that `enter` or `y` uses all of them |
 | `y` | Copy the path, URL, Jira key, folder, or todo text (`pbcopy` and a tmux buffer) |

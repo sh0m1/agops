@@ -644,6 +644,10 @@ The picker keeps the session list on the left and the details on the right. When
 each pane keeps its selection, scroll position, and filter. The details cursor stops
 on each line that opens something: the plan and task, the `cwd` line (the pane), a Jira key, a
 page, an Artifact, a plan doc, or a todo. `j` and `k` skip headings, blank lines, and titles.
+In the right pane, `t` folds or unfolds Tasks. Each plan starts expanded, and the picker
+remembers its fold state until the popup closes. Folded tasks are hidden from search and lose
+their marks. `ctrl-d` and `ctrl-u` jump half a pane and stop at the ends. `[` and `]` jump
+between visible sections, and `p` jumps to the first visible pull request.
 The bottom of the right pane shows the full text of the selected detail row. `enter` or `o`
 opens the line (the `cwd` line jumps to the pane), `tab` marks lines, `y` copies the path, URL,
 key, folder, or todo text with `pbcopy` and to a tmux buffer, `h` or `esc` goes back to the session

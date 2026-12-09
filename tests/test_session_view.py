@@ -1130,6 +1130,98 @@ def test_picker_colors_preserve_wrapping_and_reset_on_plain_text() -> None:
     assert styled_lines(text, 4, {}) == [[("界ab", 0, 4)]]
 
 
+def test_task_fold_follows_the_plan_when_a_session_links_to_it(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    picker = Picker(hub, runner=FakeTmux())
+
+    def dialog(action, *args):
+        return action(*args)
+
+    try:
+        picker.load("never", previews=False)
+        screen = PickerScreen(picker, "plan-shared-plan")
+        screen.action("l", dialog)
+        screen.action("]", dialog)
+        assert screen.items[screen.right.key].copy == "shared-plan/first"
+        screen.right.marks.add(screen.right.key)
+        screen.action("t", dialog)
+        assert screen.items[screen.right.key].copy == "shared-plan"
+        assert screen.right.marks == set()
+        assert any("Tasks (2 hidden)" in row.text for row in screen.right.visible)
+
+        write_link(_codex_record())
+        picker.load("never", previews=False)
+        screen.reload_rows("%3")
+        assert any("Tasks (2 hidden)" in row.text for row in screen.right.visible)
+        screen.action("t", dialog)
+        assert screen.items[screen.right.key].copy == "shared-plan"
+        screen.action("]", dialog)
+        assert screen.items[screen.right.key].copy == "shared-plan/first"
+        screen.action("t", dialog)
+        assert screen.items[screen.right.key].section == "session"
+        assert all(item.section != "tasks" for item in screen.items.values())
+    finally:
+        picker.cleanup()
+
+
+def test_right_pane_pages_and_jumps_between_visible_sections(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    saved = pull_requests.PullRef("example/repo", "42")
+    branch = pull_requests.PullRef("example/repo", "43")
+    record = _codex_record()
+    record["urls"] = [{"url": saved.url}]
+    write_link(record)
+    fzf = FakeFzf()
+    picker = Picker(hub, runner=FakeTmux(), fzf_runner=fzf)
+
+    def dialog(action, *args):
+        return action(*args)
+
+    try:
+        picker.load("never", previews=False)
+        screen = PickerScreen(picker, "%3")
+        screen.action("l", dialog)
+        screen.height = 8
+        first = screen.right.key
+        screen.action("\x15", dialog)
+        assert screen.right.key == first
+        screen.action("\x04", dialog)
+        assert screen.items[screen.right.key].section == "tasks"
+        screen.action("G", dialog)
+        last = screen.right.key
+        screen.action("\x04", dialog)
+        assert screen.right.key == last
+
+        screen.action("t", dialog)
+        lookup = pull_requests.Lookup()
+        screen.lookup = lookup
+        lookup.updates.put(pull_requests.Result({
+            branch: pull_requests.PullInfo(branch, "Branch PR", "draft"),
+        }, branch, done=True))
+        assert screen.poll_prs()
+        assert screen.right.key == last
+        assert "shared-plan" in screen.folded_plans
+        screen.action("p", dialog)
+        assert screen.items[screen.right.key].target == branch.url
+
+        filtered = [
+            f"{index}\tx" for index, row in enumerate(screen.right.rows)
+            if row.key and screen.items[row.key].section in {"pulls", "artifacts"}
+        ]
+        fzf.answers.append((0, "\n".join(filtered)))
+        screen.right.query = "filtered"
+        screen.filter_rows(screen.right, screen.right.key)
+        screen.action("]", dialog)
+        assert screen.items[screen.right.key].section == "artifacts"
+        screen.action("[", dialog)
+        assert screen.items[screen.right.key].target == branch.url
+        assert "First task" not in plain(fzf.calls[0][1])
+    finally:
+        picker.cleanup()
+
+
 def test_r_refreshes_jira_now_and_redraws_the_previews(
     hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:

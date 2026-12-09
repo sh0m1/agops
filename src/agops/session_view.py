@@ -823,6 +823,7 @@ class DetailItem:
     target: str
     copy: str
     full: tuple[str, ...]
+    section: str = "overview"
 
 
 Row = tuple[str, DetailItem | None]
@@ -836,6 +837,7 @@ def detail_rows(
     *,
     pr_mentions: Iterable[pull_requests.Mention] = (),
     pr_result: pull_requests.Result | None = None,
+    tasks_folded: bool = False,
 ) -> list[Row]:
     """The lines of one pane below its name and meta lines, for the preview and the details.
 
@@ -915,9 +917,10 @@ def detail_rows(
             else "(none; link one with L or `agops sessions link <plan>`)"
         )
         rows.append((label("plan") + paint("muted", none), None))
-    if entry.get("tasks"):
-        rows += heading("Tasks")
-    for task in entry.get("tasks") or []:
+    tasks = entry.get("tasks") or []
+    if tasks:
+        rows += heading(f"Tasks ({len(tasks)} hidden)" if tasks_folded else "Tasks")
+    for task in () if tasks_folded else tasks:
         status = task["status"]
         owner = f" by {task['owner']}" if task.get("owner") else ""
         current = task["id"] == entry.get("task")
@@ -932,7 +935,7 @@ def detail_rows(
             full += [label("session") + "Current task"]
         full += ["", note_hint]
         copy = f"{plan}/{task['id']}"
-        rows.append((line, DetailItem("note", str(plan), copy, tuple(full))))
+        rows.append((line, DetailItem("note", str(plan), copy, tuple(full), section="tasks")))
     if entry.get("kind") != "plan":
         agent = paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])
         project = "  " + paint("muted", f"({entry['project']})") if entry.get("project") else ""
@@ -944,7 +947,7 @@ def detail_rows(
             "",
             hint("enter jumps to this pane and closes the popup; y copies the folder"),
         ]
-        rows.append((cwd, DetailItem("pane", entry["pane"], entry["cwd"], tuple(full))))
+        rows.append((cwd, DetailItem("pane", entry["pane"], entry["cwd"], tuple(full), "session")))
     if entry.get("jira"):
         rows += heading("Jira")
     for item in entry.get("jira") or []:
@@ -972,7 +975,7 @@ def detail_rows(
         full += [label("url") + paint("url", url)] if url else []
         full += [label("note") + note] if problem else []
         full += ["", hint("enter opens the issue; y copies the key")]
-        rows.append((line, DetailItem("jira", key, key, tuple(full))))
+        rows.append((line, DetailItem("jira", key, key, tuple(full), section="jira")))
     pulls = pull_requests.visible_pulls(pr_mentions, pr_result or pull_requests.Result({}))
     if pulls or (pr_result and pr_result.unavailable):
         rows += heading("Pull requests")
@@ -988,7 +991,7 @@ def detail_rows(
         full += [label("title") + title] if title else []
         full += [label("source") + ", ".join(sources), label("url") + paint("url", ref.url)]
         full += ["", hint("enter opens the pull request; y copies the URL")]
-        rows.append((line, DetailItem("url", ref.url, ref.url, tuple(full))))
+        rows.append((line, DetailItem("url", ref.url, ref.url, tuple(full), section="pulls")))
     if pr_result and pr_result.unavailable:
         rows.append(("  " + hint("Some GitHub lookups were unavailable"), None))
     if entry.get("pages"):
@@ -1002,7 +1005,7 @@ def detail_rows(
         full += ["", hint("enter opens the page; y copies the path")]
         shown = title if present else paint("muted", f"{title} (missing)")
         line = f"  {paint('muted', added[:10])}  {shown}"
-        rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
+        rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full), "pages")))
     pr_urls = {ref.url for ref, _, _ in pulls}
     saved_links = [
         item for item in entry.get("urls") or [] if item["url"].lower() not in pr_urls
@@ -1013,7 +1016,7 @@ def detail_rows(
         url = item["url"]
         line = "  " + paint("url", url)
         full = (label("url") + paint("url", url), "", hint("enter opens the link; y copies it"))
-        rows.append((line, DetailItem("url", url, url, full)))
+        rows.append((line, DetailItem("url", url, url, full, section="links")))
     if entry.get("artifacts"):
         rows += heading("Artifacts" + (" (plan cancelled)" if cancelled else ""))
     for artifact in entry.get("artifacts") or []:
@@ -1022,7 +1025,7 @@ def detail_rows(
         full = [label("artifact") + (title or "-"), label("url") + paint("url", url)]
         full += ["", hint("enter opens the Artifact; y copies the URL")]
         line = "  " + "  ".join(part for part in (title, paint("url", url)) if part)
-        rows.append((line, DetailItem("url", url, url, tuple(full))))
+        rows.append((line, DetailItem("url", url, url, tuple(full), section="artifacts")))
     if entry.get("files"):
         rows += heading("Files (this session)")
     for file, present in pages_present(entry.get("files") or []):
@@ -1034,7 +1037,7 @@ def detail_rows(
         full += ["", hint("enter opens the file; y copies the path")]
         shown = title if present else paint("muted", f"{title} (missing)")
         line = f"  {paint('muted', added[:10])}  {shown}"
-        rows.append((line, DetailItem("path", file["path"], file["path"], tuple(full))))
+        rows.append((line, DetailItem("path", file["path"], file["path"], tuple(full), "files")))
     if entry.get("docs"):
         rows += heading("Plan docs")
     for doc in newest_first(entry.get("docs") or []):
@@ -1050,7 +1053,7 @@ def detail_rows(
             f"  {paint('muted', f'{modified:<10}')}  "
             f"{paint('kind', f'{doc["kind"]:<7}')} {doc['title']}"
         )
-        rows.append((line, DetailItem("path" if path else "none", path, path, tuple(full))))
+        rows.append((line, DetailItem("path" if path else "none", path, path, tuple(full), "docs")))
     if entry.get("todos"):
         rows += heading("Todos")
     for todo in entry.get("todos") or []:
@@ -1061,7 +1064,7 @@ def detail_rows(
         full += [label("line") + str(todo["line"])] if todo.get("line") else []
         full += ["", hint("enter opens the plan note; y copies the text")]
         line = f"  {paint('muted', f'{day:<10}')}  {todo_text(todo['text'], plan)}"
-        item = DetailItem("note" if plan else "none", plan or "", whole, tuple(full))
+        item = DetailItem("note" if plan else "none", plan or "", whole, tuple(full), "todos")
         rows.append((line, item))
     return rows
 

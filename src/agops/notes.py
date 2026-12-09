@@ -1712,8 +1712,7 @@ def _doc_renames(files: list[Path], source: Path, label: str) -> dict[str, str]:
     return renamed
 
 
-def _doc_entry(file: Path, relative: str, text: str) -> dict[str, Any]:
-    """The index entry of one doc, page or diagram; `relative` is its vault path."""
+def _doc_metadata(file: Path, text: str) -> dict[str, Any]:
     suffix = file.suffix.lower()
     plans: list[str] = []
     tasks: list[str] = []
@@ -1730,17 +1729,53 @@ def _doc_entry(file: Path, relative: str, text: str) -> dict[str, Any]:
     else:
         kind = "diagram"
         title = file.stem.removesuffix(".drawio") + (" (draw.io)" if suffix == ".drawio" else "")
+    return {"kind": kind, "title": title or file.stem, "plans": plans, "tasks": tasks}
+
+
+def _doc_entry(file: Path, relative: str, text: str) -> dict[str, Any]:
+    """The index entry of one doc, page or diagram; `relative` is its vault path."""
+    return _doc_location(file, relative, file.stat().st_mtime) | _doc_metadata(file, text)
+
+
+def _doc_location(file: Path, relative: str, modified: float) -> dict[str, Any]:
     return {
         "relative": relative,
-        "kind": kind,
-        "title": title or file.stem,
         "stem": file.stem,
         "tail": f"{file.parent.name}/{file.name}",
         "group": posixpath.dirname(relative)[len(DOCS_DIR) + 1 :],
-        "modified": datetime.fromtimestamp(file.stat().st_mtime).date(),
-        "plans": plans,
-        "tasks": tasks,
+        "modified": datetime.fromtimestamp(modified).date(),
     }
+
+
+def _doc_cache_path(target: Path) -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").expanduser()
+    key = hashlib.sha256(os.fsencode(target)).hexdigest()
+    return base / "agops" / "picker-docs" / f"v1-{key}.json"
+
+
+def _read_doc_cache(path: Path | None) -> dict[str, Any]:
+    if path is not None:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def _cached_doc(row: Any, signature: list[int]) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or row.get("stat") != signature:
+        return None
+    meta = row.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+    if meta.get("kind") not in ("page", "doc", "diagram") or not isinstance(meta.get("title"), str):
+        return None
+    for key in ("plans", "tasks"):
+        if not isinstance(meta.get(key), list) or not all(isinstance(s, str) for s in meta[key]):
+            return None
+    return {key: meta[key] for key in ("kind", "title", "plans", "tasks")}
 
 
 class NotesBridge:
@@ -2017,7 +2052,9 @@ class NotesBridge:
             )
         return [page for _, page in sorted(found, key=lambda item: item[0], reverse=True)[:limit]]
 
-    def plan_docs(self, plan_ids: Iterable[str]) -> dict[str, list[dict[str, Any]]]:
+    def plan_docs(
+        self, plan_ids: Iterable[str], *, cache: bool = False
+    ) -> dict[str, list[dict[str, Any]]]:
         """Docs, pages and diagrams of each plan, read-only from the configured docs folders.
 
         The entries and the matching are the same as in a sync, but nothing is copied.
@@ -2032,29 +2069,46 @@ class NotesBridge:
         if target is None or not target.is_dir() or not wanted:
             return result
         settings, _ = _load_settings(target, create=False)
+        resolved = target.resolve()
+        cache_path = _doc_cache_path(resolved) if cache else None
+        index = _read_doc_cache(cache_path)
+        current: dict[str, Any] = {}
         docs: list[dict[str, Any]] = []
-        for _raw, source, folder, label in _doc_folders(settings["docs"], target.resolve(), []):
+        for _raw, source, folder, label in _doc_folders(settings["docs"], resolved, []):
             files = _doc_files(source)
             renamed = _doc_renames(files, source, label)
             for file in files:
                 inner = file.relative_to(source).as_posix()
                 relative = f"{DOCS_DIR}/{folder}/{renamed.get(inner, inner)}"
                 try:
-                    if file.stat().st_size > MAX_DOC_BYTES:
+                    stat = file.stat()
+                    if stat.st_size > MAX_DOC_BYTES:
                         continue
-                    text = (
-                        file.read_text(encoding="utf-8", errors="replace")
-                        if file.suffix.lower() in {".md", PAGE_SUFFIX}
-                        else ""
-                    )
+                    path = str(file)
+                    signature = [
+                        stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+                    ]
+                    metadata = _cached_doc(current.get(path, index.get(path)), signature)
+                    if metadata is None:
+                        text = (
+                            file.read_text(encoding="utf-8", errors="replace")
+                            if file.suffix.lower() in {".md", PAGE_SUFFIX}
+                            else ""
+                        )
+                        if any(pattern.search(text) for pattern in SECRET_PATTERNS):
+                            continue
+                        metadata = _doc_metadata(file, text)
                 except OSError:
                     continue
-                if any(pattern.search(text) for pattern in SECRET_PATTERNS):
-                    continue
-                entry = _doc_entry(file, relative, text)
-                entry["path"] = str(file)
+                if cache:
+                    current[path] = {"stat": signature, "metadata": metadata}
+                entry = _doc_location(file, relative, stat.st_mtime) | metadata
+                entry["path"] = path
                 entry["vault_path"] = str(target / relative)
                 docs.append(entry)
+        if cache_path is not None and current != index:
+            with contextlib.suppress(OSError):
+                _atomic_write(cache_path, json.dumps(current))
         context = _Context(
             docs=docs, plan_ids=[str(summary["id"]) for summary in self.hub.list_plans()]
         )

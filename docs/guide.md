@@ -640,13 +640,22 @@ without a plan are skipped and named, and one failed cancel does not stop the ot
 the other keys act on the row under the cursor only. When the link of a pane names a cancelled plan, the pane drops that plan and
 keeps its pages, Artifacts, and Jira keys.
 
-In the details, the right side keeps the lines of the preview and gets a cursor. The cursor stops
+The picker keeps the session list on the left and the details on the right. When focus moves,
+each pane keeps its selection, scroll position, and filter. The details cursor stops
 on each line that opens something: the plan and task, the `cwd` line (the pane), a Jira key, a
-page, an Artifact, a plan doc, or a todo; `j`/`k` skip headings, blank lines, and titles. The left
-side shows the session list and the full text of the line under the cursor. `enter` or `o`
+page, an Artifact, a plan doc, or a todo. `j` and `k` skip headings, blank lines, and titles.
+The bottom of the right pane shows the full text of the selected detail row. `enter` or `o`
 opens the line (the `cwd` line jumps to the pane), `tab` marks lines, `y` copies the path, URL,
 key, folder, or todo text with `pbcopy` and to a tmux buffer, `h` or `esc` goes back to the session
 list, and `q` closes the picker.
+
+The picker checks the configured document folders each time it opens. It caches the metadata of
+unchanged documents locally and reads new or changed files from their sources.
+
+**Pull requests** shows the PR for the pane's current branch, saved PR URLs, and PRs referenced
+by the linked task or plan. The picker checks GitHub in the background through `gh`.
+It verifies shorthand such as `owner/repo#42` before showing it as a pull request.
+Use Enter to open a PR or `y` to copy its URL.
 
 `agops sessions link PLAN [--task T] [--jira KEY ...]` sets a manual link that wins over claims;
 `--clear` removes it. `agops sessions labels` writes the `@agops_link` pane option, which a pane

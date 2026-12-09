@@ -26,7 +26,10 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from yaml import YAMLError
+
 from . import jira as jira_cache
+from . import pull_requests
 from .config import jira_settings
 from .sessions import (
     ARTIFACT_URL,
@@ -43,7 +46,7 @@ from .sessions import (
     set_link_source,
     write_link,
 )
-from .state import PlanState, State, load_plan, load_state, parse_time
+from .state import PlanState, State, load_plan, load_state, load_yaml, parse_time
 from .views import task_status
 
 if TYPE_CHECKING:
@@ -428,6 +431,25 @@ class SessionView:
         self.runner = runner
         self._plans: dict[str, PlanInfo] | None = None
         self._projects: dict[str, str | None] = {}
+        self._github_repos: dict[str, set[str]] | None = None
+        self.pull_mentions: dict[str, list[pull_requests.Mention]] = {}
+        self.pull_paths: dict[str, tuple[str, ...]] = {}
+
+    def github_alias(self, name: str) -> str | None:
+        if self._github_repos is None:
+            repos: dict[str, set[str]] = {}
+            for path in (self.hub.root / "memory" / "projects").glob("*.yaml"):
+                try:
+                    definition = load_yaml(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError, YAMLError):
+                    continue
+                remote = definition.get("remote") if isinstance(definition, dict) else None
+                if isinstance(remote, str) and (repo := pull_requests.github_repo(remote)):
+                    for alias in (path.stem.lower(), repo.split("/", 1)[1]):
+                        repos.setdefault(alias, set()).add(repo)
+            self._github_repos = repos
+        matches = self._github_repos.get(name, set())
+        return next(iter(matches)) if len(matches) == 1 else None
 
     @property
     def plans(self) -> dict[str, PlanInfo]:
@@ -491,6 +513,12 @@ class SessionView:
         entry["plan_status"] = info.status if info else None
         entry["task_title"] = info.tasks.get(entry["task"] or "") if info else None
         entry["label"] = label_for(entry)
+        self.pull_paths[pane.pane] = tuple(dict.fromkeys(
+            cwd for cwd in (pane.cwd, (record or {}).get("cwd")) if isinstance(cwd, str) and cwd
+        ))
+        self.pull_mentions[pane.pane] = pull_requests.mentions(
+            (item["url"] for item in entry["urls"]), "saved link"
+        )
         return entry
 
     def plan_entries(self, shown: Iterable[str]) -> list[dict[str, Any]]:
@@ -524,7 +552,9 @@ class SessionView:
         panes = agent_panes(list_panes(self.runner) if panes is None else panes)
         return [self.entry(pane, match_record(pane, records)) for pane in panes]
 
-    def enrich(self, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def enrich(
+        self, entries: list[dict[str, Any]], *, cache_docs: bool = False
+    ) -> list[dict[str, Any]]:
         """Add task state, plan docs and linked todos; read-only, once per plan."""
         from .notes import NotesBridge
 
@@ -533,7 +563,7 @@ class SessionView:
             return entries
         bridge = NotesBridge(self.hub)
         try:
-            docs = bridge.plan_docs(plan_ids)
+            docs = bridge.plan_docs(plan_ids, cache=cache_docs)
         except (OSError, ValueError):
             docs = {}
         try:
@@ -550,7 +580,8 @@ class SessionView:
             if not plan_id:
                 continue
             plan_state = state.plans.get(plan_id) or PlanState(plan_id)
-            task = plan_state.tasks.get(entry.get("task") or "")
+            task_id = entry.get("task")
+            task = plan_state.tasks.get(task_id or "")
             entry["task_status"] = task.status if task else None
             entry["task_owner"] = task.owner if task else None
             info = self.plans.get(plan_id)
@@ -569,6 +600,19 @@ class SessionView:
                 for doc in docs.get(plan_id, [])[:DOC_LIMIT]
             ]
             items = todos.for_plan(plan_id) if todos is not None else []
+            tasks = [
+                task_state for key, task_state in plan_state.tasks.items()
+                if not task_id or key == task_id
+            ]
+            refs = self.pull_mentions.setdefault(entry["pane"], [])
+            refs.extend(pull_requests.mentions(
+                (evidence for task_state in tasks for evidence in task_state.evidence),
+                "task evidence", self.github_alias,
+            ))
+            linked_todos = todos.for_plan(plan_id, state=None) if todos is not None else []
+            refs.extend(pull_requests.mentions(
+                (item.text for item in linked_todos), "todo", self.github_alias,
+            ))
             entry["jira"] = plan_jira(
                 entry.get("jira") or [],
                 jira_cache.extract_keys(
@@ -784,6 +828,9 @@ def detail_rows(
     jira: dict[str, dict[str, Any]] | None = None,
     color: bool = False,
     site: str | None = None,
+    *,
+    pr_mentions: Iterable[pull_requests.Mention] = (),
+    pr_result: pull_requests.Result | None = None,
 ) -> list[Row]:
     """The lines of one pane below its name and meta lines, for the preview and the details.
 
@@ -907,6 +954,24 @@ def detail_rows(
         full += [label("note") + note] if problem else []
         full += ["", hint("enter opens the issue; y copies the key")]
         rows.append((line, DetailItem("jira", key, key, tuple(full))))
+    pulls = pull_requests.visible_pulls(pr_mentions, pr_result or pull_requests.Result({}))
+    if pulls or (pr_result and pr_result.unavailable):
+        rows += heading("Pull requests")
+    for ref, info, sources in pulls:
+        status = info.state if info else ""
+        status_color = {"draft": "muted", "merged": "plan", "closed": "red"}.get(status, "green")
+        shown_status = state(status, status_color) if status else ""
+        title = info.title if info else ""
+        name = paint("key", ref.label)
+        line = "  " + "  ".join(part for part in (name, shown_status, title) if part)
+        full = [label("PR") + name]
+        full += [label("status") + shown_status] if shown_status else []
+        full += [label("title") + title] if title else []
+        full += [label("source") + ", ".join(sources), label("url") + paint("url", ref.url)]
+        full += ["", hint("enter opens the pull request; y copies the URL")]
+        rows.append((line, DetailItem("url", ref.url, ref.url, tuple(full))))
+    if pr_result and pr_result.unavailable:
+        rows.append(("  " + hint("Some GitHub lookups were unavailable"), None))
     if entry.get("pages"):
         rows += heading("Pages (this session" + ("; plan cancelled)" if cancelled else ")"))
     for page, present in pages_present(entry.get("pages") or []):
@@ -919,9 +984,13 @@ def detail_rows(
         shown = title if present else paint("muted", f"{title} (missing)")
         line = f"  {paint('muted', added[:10])}  {shown}"
         rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
-    if entry.get("urls"):
+    pr_urls = {ref.url for ref, _, _ in pulls}
+    saved_links = [
+        item for item in entry.get("urls") or [] if item["url"].lower() not in pr_urls
+    ]
+    if saved_links:
         rows += heading("Saved links")
-    for item in entry.get("urls") or []:
+    for item in saved_links:
         url = item["url"]
         line = "  " + paint("url", url)
         full = (label("url") + paint("url", url), "", hint("enter opens the link; y copies it"))
@@ -979,10 +1048,11 @@ def detail_rows(
 
 
 def render(
-    entry: dict[str, Any], jira: dict[str, dict[str, Any]] | None = None, color: bool = False
+    entry: dict[str, Any], jira: dict[str, dict[str, Any]] | None = None, color: bool = False,
+    *, pr_mentions: Iterable[pull_requests.Mention] = (),
 ) -> str:
     """The details of one pane, for `sessions show` and the picker preview."""
-    rows = detail_rows(entry, jira, color)
+    rows = detail_rows(entry, jira, color, pr_mentions=pr_mentions)
     return "\n".join([*pane_heading(entry, color), "", *(line for line, _ in rows)]) + "\n"
 
 
@@ -1589,9 +1659,8 @@ class Picker:
 
     Below the panes, a group lists the open plans that no pane shows.
 
-    Each pane's details are written to a preview file before fzf starts, so moving the
-    cursor only runs `cat`. Jira status comes from the cache; stale keys refresh in the
-    background, and r refreshes them now.
+    Jira status comes from the cache. Stale keys refresh in the background, and r
+    refreshes them now.
     """
 
     def __init__(
@@ -1631,15 +1700,15 @@ class Picker:
                 self._jira_settings = {"site": None, "projects": []}
         return self._jira_settings
 
-    def load(self, refresh: str = "background") -> None:
-        """Read the panes, links, hub and caches again, then write the preview files."""
+    def load(self, refresh: str = "background", *, previews: bool = True) -> None:
+        """Read the panes, links, hub and caches, then prepare the requested previews."""
         self.view = SessionView(self.hub, self.runner)  # a cancel changes the plans
         panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
         records = list_links()
         self.panes = {pane.pane: pane for pane in panes}
         entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
         plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
-        self.view.enrich([*entries, *plans])
+        self.view.enrich([*entries, *plans], cache_docs=True)
         self.entries, self.plan_rows = entries, plans
         self.rows = [*entries, *([None, *plans] if plans else [])]
         set_labels(self.entries, self.runner, prune=True)
@@ -1648,10 +1717,15 @@ class Picker:
         self.jira = jira_cache.status(keys, refresh) if keys else {}
         if self.preview_dir is None:
             self.preview_dir = Path(tempfile.mkdtemp(prefix="agops-pick-"))
-        for entry in shown:
-            (self.preview_dir / f"{entry['pane']}.txt").write_text(
-                render(entry, self.jira, color=True), encoding="utf-8"
-            )
+        if previews:
+            for entry in shown:
+                (self.preview_dir / f"{entry['pane']}.txt").write_text(
+                    render(
+                        entry, self.jira, color=True,
+                        pr_mentions=self.view.pull_mentions.get(entry["pane"], ()),
+                    ),
+                    encoding="utf-8",
+                )
 
     def cleanup(self) -> None:
         if self.preview_dir is not None:
@@ -1742,6 +1816,17 @@ class Picker:
         return [line.split("\t", 1)[0] for line in out if line] if code == 0 else []
 
     def run(self) -> int:
+        """Open an interactive picker, with a fallback for terminals without curses."""
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            try:
+                from .picker_screen import run_screen
+            except ImportError:
+                pass
+            else:
+                return run_screen(self)
+        return self.run_fzf()
+
+    def run_fzf(self) -> int:
         """Show the list until enter jumps to a pane or esc closes it.
 
         The cursor starts on the pane the popup was opened from (see `current_pane`).
@@ -2074,7 +2159,10 @@ class Picker:
         After an open or a copy, the rows show again on the same row.
         """
         assert self.preview_dir is not None
-        rows = detail_rows(entry, self.jira, color=True, site=self.jira_settings["site"])
+        rows = detail_rows(
+            entry, self.jira, color=True, site=self.jira_settings["site"],
+            pr_mentions=self.view.pull_mentions.get(entry["pane"], ()),
+        )
         items = [item for _, item in rows if item is not None]
         # fzf positions (from 1, without the header lines) of the rows that open something
         positions = [index + 1 for index, (_, item) in enumerate(rows) if item is not None]

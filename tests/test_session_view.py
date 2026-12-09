@@ -11,16 +11,18 @@ from typing import Any
 import pytest
 from conftest import project as make_project
 
-from agops import cli
+from agops import cli, pull_requests
 from agops import jira as jira_cache
 from agops.config import config_path
 from agops.hub import Hub
 from agops.notes import NotesBridge
+from agops.picker_screen import PickerScreen, styled_lines
 from agops.session_view import (
     MARKER_FORMAT,
     NOTIFY_MS,
     PANE_FORMAT,
     PICK_ACTIONS,
+    STYLES,
     Pane,
     Picker,
     PlanInfo,
@@ -63,7 +65,8 @@ from agops.sessions import (
     set_link_source,
     write_link,
 )
-from agops.state import load_state
+from agops.state import TaskState, load_state
+from agops.todos import parse_todos
 
 CLAUDE = "3900b659-3a26-40f2-9975-d4d7b4eacfb4"
 CODEX = "019abcde-1234-7890-abcd-0123456789ab"
@@ -555,6 +558,57 @@ def test_plan_docs_is_read_only(
     assert sorted(p.relative_to(vault) for p in vault.rglob("*")) == before
 
 
+def test_picker_doc_cache_tracks_file_and_folder_changes(
+    hub: Hub, fake_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    page = docs / "shared-plan-design.html"
+    page.write_text("<title>First</title><p>Body</p>", encoding="utf-8")
+    vault = tmp_path / "vault"
+    bridge = NotesBridge(hub)
+    bridge.connect(vault)
+    settings = vault / "notes.yaml"
+    settings.write_text(f"docs:\n  reference: {docs}\n", encoding="utf-8")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    reads = []
+    read_text = Path.read_text
+
+    def track_read(path, *args, **kwargs):
+        if path.parent == docs:
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", track_read)
+
+    def found():
+        return NotesBridge(hub).plan_docs(["shared-plan"], cache=True)["shared-plan"]
+
+    assert found()[0]["title"] == "First"
+    assert found()[0]["title"] == "First"
+    assert reads == [page]
+    cache = next((tmp_path / "cache").rglob("*.json"))
+    assert "Body" not in cache.read_text()
+    assert cache.stat().st_mode & 0o777 == 0o600
+
+    page.write_text("<title>Updated</title>", encoding="utf-8")
+    assert found()[0]["title"] == "Updated"
+    renamed = page.with_name("shared-plan-new.html")
+    page.rename(renamed)
+    assert [doc["path"] for doc in found()] == [str(renamed)]
+    cache.write_text("{", encoding="utf-8")
+    assert found()[0]["title"] == "Updated"
+    assert reads == [page, page, renamed, renamed]
+    renamed.unlink()
+    assert found() == []
+    page.write_text("<title>Restored</title>", encoding="utf-8")
+    assert found()[0]["title"] == "Restored"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(page))  # A file cannot contain a cache directory.
+    assert found()[0]["title"] == "Restored"
+    settings.write_text("docs: []\n", encoding="utf-8")
+    assert found() == []
+
+
 # Picker
 
 ITEM = {
@@ -937,7 +991,114 @@ def test_shift_l_saves_urls_and_j_opens_the_latest_after_reopening(
     assert "J:clear-selection+print(open-link)+accept" in _binds(fzf.calls[0][0])
     assert "Saved links" in plain(fzf.previews[0]["%3"])
     assert pull in plain(fzf.calls[3][1])
+    assert "example/repo#42" in plain(fzf.calls[3][1])
     assert issue in plain(fzf.calls[3][1])
+
+
+def test_picker_prs_include_task_evidence_and_linked_todos(
+    hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = _codex_record()
+    record["urls"] = [{"url": "https://github.com/example/repo/pull/42"}]
+    write_link(record)
+    state = load_state(hub.root)
+    state.plans["shared-plan"].tasks.update(
+        first=TaskState(evidence=["https://github.com/example/repo/pull/42"]),
+        second=TaskState(evidence=["https://github.com/example/repo/pull/43"]),
+    )
+    monkeypatch.setattr("agops.session_view.load_state", lambda _: state)
+    todos = parse_todos(
+        "- [x] Review https://github.com/other/changes/pull/10 [[shared-plan]]\n"
+        "- [ ] Check repo#55 [[shared-plan]]\n"
+        "- [ ] Other https://github.com/other/changes/pull/11\n",
+        {"shared-plan"},
+        "Inbox",
+        "Todo/ALL.md",
+    )
+    monkeypatch.setattr(NotesBridge, "todo_list", lambda _: (todos, []))
+    projects = hub.root / "memory" / "projects"
+    projects.mkdir(parents=True, exist_ok=True)
+    (projects / "sample.yaml").write_text("remote: github.com/example/repo\n", encoding="utf-8")
+    view = SessionView(hub, runner=FakeTmux())
+    _, codex = view.entries()
+    plan = plan_entry(view.plans["shared-plan"])
+    view.enrich([codex, plan])
+    mentions = view.pull_mentions["%3"]
+    assert {(ref.ref.label, ref.source, ref.linked) for ref in mentions} == {
+        ("example/repo#42", "saved link", True),
+        ("example/repo#42", "task evidence", True),
+        ("example/repo#55", "todo", False),
+        ("other/changes#10", "todo", True),
+    }
+    assert any(ref.ref.number == "43" for ref in view.pull_mentions[plan["pane"]])
+    rows = detail_rows(codex, pr_mentions=mentions)
+    linked = [item for _, item in rows if item and item.target == record["urls"][0]["url"]]
+    assert len(linked) == 1
+    assert linked[0].copy == linked[0].target
+    assert any("saved link, task evidence" in text for text in linked[0].full)
+
+
+def test_persistent_picker_switches_focus_and_reuses_link_and_search_actions(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    url = "https://github.com/example/repo/pull/42"
+    record = _codex_record()
+    record["urls"] = [{"url": url}]
+    write_link(record)
+    tmux, opener = FakeTmux(), Recorder()
+    fzf = FakeFzf((0, "1\tfixing things\n"))
+    picker = Picker(hub, runner=tmux, open_runner=opener, fzf_runner=fzf)
+
+    def dialog(action, *args):
+        return action(*args)
+
+    try:
+        picker.load("never", previews=False)
+        screen = PickerScreen(picker, "%3")
+        assert STYLES["codex"] in screen.left.visible[1].text
+        assert any(STYLES["url"] in text for item in screen.items.values() for text in item.full)
+        screen.left.top = 1
+        screen.right.top = 2
+        assert not screen.action("l", dialog)
+        assert screen.active is screen.right
+        assert not screen.action("j", dialog)
+        selected = screen.right.key
+        ref = pull_requests.PullRef("example/repo", "42")
+        lookup = pull_requests.Lookup()
+        screen.lookup = lookup
+        lookup.updates.put(pull_requests.Result({
+            ref: pull_requests.PullInfo(ref, "Tidy picker", "draft"),
+        }, ref, done=True))
+        assert screen.poll_prs()
+        assert screen.right.key == selected
+        assert any("Tidy picker" in row.text for row in screen.right.visible)
+        assert not screen.action("h", dialog)
+        assert screen.active is screen.left
+        assert not screen.action("J", dialog)
+        assert opener.calls[0][1] == url
+        assert not screen.action("l", dialog)
+        assert (screen.left.top, screen.right.top, screen.right.key) == (1, 2, selected)
+        assert fzf.calls == []  # Navigation and direct URL opens do not start fzf.
+        assert not screen.action("h", dialog)
+        assert not screen.action("/", dialog)
+        assert not screen.action("f", dialog)
+        assert "--filter=f" in fzf.calls[0][0]
+        assert not screen.action("\x1b", dialog)
+        assert screen.left.query == "f"
+        assert screen.left.key == "%3"
+        assert not screen.searching
+    finally:
+        picker.cleanup()
+
+
+def test_picker_colors_preserve_wrapping_and_reset_on_plain_text() -> None:
+    sgr = STYLES["url"]
+    text = f"\x1b[{sgr}m界abcd\x1b[0m!"
+    assert styled_lines(text, 4, {sgr: 42, "": 9}, wrap=True) == [
+        [("界ab", 42, 4)],
+        [("cd", 42, 2), ("!", 9, 1)],
+    ]
+    assert styled_lines(text, 4, {}) == [[("界ab", 0, 4)]]
 
 
 def test_r_refreshes_jira_now_and_redraws_the_previews(

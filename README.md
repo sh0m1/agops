@@ -144,7 +144,7 @@ cannot be told apart and stay without a link.
 | `agops sessions list` | One line per agent pane. `--json` adds the full documents. |
 | `agops sessions docs [--plan P] [--limit N] [--cancelled]` | List pages and Artifacts from done work. |
 | `agops sessions show [TARGET]` | Details of one pane. `TARGET` is a pane id (`%21`), a target (`0:5`), or a session id. Default: this pane. |
-| `agops sessions pick [--pane P] [--dry-run]` | fzf list of agent panes and open plans with previews, for a tmux popup. The cursor starts on the pane under the popup, or on `--pane`. `--dry-run` builds the list without fzf and prints the time. |
+| `agops sessions pick [--pane P] [--dry-run]` | Two-pane picker for a tmux popup. The cursor starts on the pane under the popup, or on `--pane`. `--dry-run` builds the previews and prints the time without opening the picker. |
 | `agops sessions link [PLAN] [--task T] [--jira KEY ...] [--clear] [--pane P] [--agent claude\|codex --session ID]` | Link the pane to a plan, task, or Jira keys. A manual link wins over claims. `--clear` removes it. |
 | `agops sessions labels` | Set the `@agops_link` pane option on every agent pane. |
 
@@ -162,7 +162,7 @@ second `esc` clears the filter, and a third `esc` (or `q`) closes the picker.
 The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
 is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
 pane" lists each open plan that no pane shows, by last activity, newest first, with the date. `j` and `k` skip the group line.
-The preview of a plan row shows its tasks with their status. On a plan row, `enter` opens the plan
+The details of a plan row show its tasks and their status. On a plan row, `enter` opens the plan
 note, because there is no pane to jump to.
 
 | Key | Action |
@@ -204,11 +204,16 @@ In the docs list:
 | `h`, `esc` | Back to the session list |
 | `q` | Close the picker |
 
-In the details, the right side keeps the lines of the preview and gets a cursor. The cursor
+Press `l` to focus the right pane and `h` to return to the left. Both panes keep their selections,
+scroll positions, and filters when focus changes. In the right pane, the cursor
 stops on the lines that open something: the plan and task, the `cwd` line (the pane), Jira keys,
 pages, Artifacts, plan docs, and todos. It skips headings, blank lines, and titles. The left side
-shows the session list and the full text of the line under the cursor (the full path, URL, Jira
-summary, or todo).
+shows the session list. **Selected**, at the bottom right, shows the full text of the detail row.
+Use `ctrl-e` and `ctrl-y` to scroll that text when the right pane has focus.
+
+**Pull requests** shows the current branch's PR and PRs linked in saved URLs, task evidence,
+and plan todos. Known URLs appear at once. The picker uses `gh` in the background to check
+the branch and fill in titles and states. Press `r` to refresh these results and Jira.
 
 | Key | Action |
 |---|---|

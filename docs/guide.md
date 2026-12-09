@@ -613,8 +613,10 @@ keys, pages, and Artifacts. The hook marks each agent pane with `@agops_link_ses
 picker finds panes by it; `tmux-agent-status` is optional. `agops setup` does not edit
 `~/.tmux.conf`, so add the binding yourself: bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
 "agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
-`enter` jumps to the pane, `l` or `o` goes into the details of the pane, `J` opens the Jira issue,
-`n` the plan note in Obsidian, `L` links or clears plan, task, and Jira keys, `tab` (or `shift-tab`) marks or
+`enter` jumps to the pane. Press `L`, paste a web URL, and press Enter to save it to the session.
+Press `l` or `o` to move into the details on the right.
+`J` opens the most recently saved URL or opens Jira when there is no saved URL.
+`n` opens the plan note in Obsidian, and `L` also links plans, tasks, and Jira keys. `tab` (or `shift-tab`) marks or
 unmarks a row and moves on, `D` cancels the plans of the marked rows (or the row under the cursor when none is
 marked; after a confirm list that starts on `keep`: press `j`, then `enter`), and `r`
 refreshes Jira. The result of an action shows above the next list and, for 3 seconds, in the
@@ -641,7 +643,7 @@ keeps its pages, Artifacts, and Jira keys.
 In the details, the right side keeps the lines of the preview and gets a cursor. The cursor stops
 on each line that opens something: the plan and task, the `cwd` line (the pane), a Jira key, a
 page, an Artifact, a plan doc, or a todo; `j`/`k` skip headings, blank lines, and titles. The left
-side shows the session list and the full text of the line under the cursor. `enter`, `l`, or `o`
+side shows the session list and the full text of the line under the cursor. `enter` or `o`
 opens the line (the `cwd` line jumps to the pane), `tab` marks lines, `y` copies the path, URL,
 key, folder, or todo text with `pbcopy` and to a tmux buffer, `h` or `esc` goes back to the session
 list, and `q` closes the picker.

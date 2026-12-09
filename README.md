@@ -169,10 +169,10 @@ note, because there is no pane to jump to.
 |---|---|
 | `j` / `k`, `g` / `G` | Move down or up, go to the first or last pane (`ctrl-j` / `ctrl-k` also work in a search) |
 | `enter` | Jump to the pane |
-| `l` or `o` | Go into the details of the pane |
-| `J` | Open the Jira issue |
+| `l` or `o` | Move into the details on the right |
+| `J` | Open the most recently saved URL, or open Jira if there is no saved URL |
 | `n` | Open the plan note in Obsidian |
-| `L` | Link or clear plan, task, and Jira keys |
+| `L` | Link a plan, task, or Jira keys. To save a web link, paste its URL and press Enter. |
 | `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `d` | Show docs from done work |
@@ -213,7 +213,7 @@ summary, or todo).
 | Key | Action |
 |---|---|
 | `j` / `k`, `g` / `G` | Move between the rows |
-| `enter`, `l`, or `o` | Open the row: open the plan note, jump to the pane (`cwd`), open the Jira issue, the file, or the URL |
+| `enter` or `o` | Open the selected row |
 | `tab` | Mark rows, so that `enter` or `y` uses all of them |
 | `y` | Copy the path, URL, Jira key, folder, or todo text (`pbcopy` and a tmux buffer) |
 | `/` or `i` | Search the rows |

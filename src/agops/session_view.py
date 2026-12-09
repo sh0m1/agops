@@ -32,6 +32,7 @@ from .sessions import (
     ARTIFACT_URL,
     LINK_LIST_LIMIT,
     add_jira,
+    add_url,
     artifact_id,
     list_links,
     new_link,
@@ -87,6 +88,9 @@ PANE_FORMAT = "\t".join(
     )
 )
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
+CODEX_ACTIVITY = frozenset({"Starting", "Ready", "Working", "Waiting", "Thinking"})
+CODEX_PROGRESS = re.compile(r"^Tasks \d+/\d+ \| ")
+CODEX_SPINNER = re.compile(r" (?:● )?[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] | ● ")
 LABEL_OPTION = "@agops_link"
 MARKER_FORMAT = "\t".join(
     f"#{{{name}}}"
@@ -179,8 +183,18 @@ class Pane:
             return self.claude_title
         title = self.title
         if self.agent == "codex" and title.startswith("codex | "):
-            parts = title.split(" | ")
-            title = parts[1] if len(parts) > 2 else title
+            payload = CODEX_MARKER.sub("", title).removeprefix("codex | ")
+            first, _, rest = payload.partition(" | ")
+            if first in CODEX_ACTIVITY and rest:
+                # The activity is first. A spinner can replace the separator before the project.
+                conversation = CODEX_PROGRESS.sub("", rest, count=1)
+                project_separator = list(CODEX_SPINNER.finditer(conversation))
+                if project_separator:
+                    title = conversation[:project_separator[-1].start()]
+                else:
+                    title = conversation.rsplit(" | ", 1)[0]
+            else:
+                title = payload
         # Claude Code prefixes its pane title with a status glyph.
         title = re.sub(r"^[^\w(\[]+\s*", "", title).strip()
         return title or self.window
@@ -231,9 +245,14 @@ def merge_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     ordered = sorted(records, key=lambda record: str(record.get("updated_at") or ""))
     merged = dict(ordered[-1])
     sources: dict[str, Any] = {}
-    for kind in ("pages", "artifacts", "files", "jira"):
+    for kind, identity in (
+        ("pages", "path"),
+        ("artifacts", "url"),
+        ("files", "path"),
+        ("jira", "key"),
+        ("urls", "url"),
+    ):
         seen: dict[str, dict[str, Any]] = {}
-        identity = {"pages": "path", "artifacts": "url", "files": "path", "jira": "key"}[kind]
         for record in ordered:
             for entry in record.get(kind) or []:
                 if isinstance(entry, dict) and entry.get(identity):
@@ -450,6 +469,7 @@ class SessionView:
             "guess": False,
             "pages": (record or {}).get("pages") or [],
             "artifacts": (record or {}).get("artifacts") or [],
+            "urls": (record or {}).get("urls") or [],
             "files": (record or {}).get("files") or [],
             "jira": (record or {}).get("jira") or [],
             "cancelled_plan": None,
@@ -899,6 +919,13 @@ def detail_rows(
         shown = title if present else paint("muted", f"{title} (missing)")
         line = f"  {paint('muted', added[:10])}  {shown}"
         rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full))))
+    if entry.get("urls"):
+        rows += heading("Saved links")
+    for item in entry.get("urls") or []:
+        url = item["url"]
+        line = "  " + paint("url", url)
+        full = (label("url") + paint("url", url), "", hint("enter opens the link; y copies it"))
+        rows.append((line, DetailItem("url", url, url, full)))
     if entry.get("artifacts"):
         rows += heading("Artifacts" + (" (plan cancelled)" if cancelled else ""))
     for artifact in entry.get("artifacts") or []:
@@ -1213,6 +1240,8 @@ def link_session(
     pane: Pane | None = None,
     agent: str | None = None,
     session: str | None = None,
+    *,
+    url: str | None = None,
 ) -> dict[str, Any]:
     """Set, change or clear the manual link of one agent session and return its record.
 
@@ -1261,6 +1290,8 @@ def link_session(
         set_link_source(record, "manual", plan, task)
     if jira and not clear:
         add_jira(record, jira, "manual")
+    if url is not None:
+        add_url(record, url)
     write_link(record)
     return record
 
@@ -1411,17 +1442,17 @@ def doc_preview(doc: dict[str, Any], docs: list[dict[str, Any]], color: bool = F
 # The lists open in normal mode, as in vim: j and k move, letters run actions, and / or i
 # shows the input for a search. esc goes back to normal mode, then clears the filter,
 # then closes the list. ctrl-j, ctrl-k and the arrow keys move in both modes.
-# l (or o) goes into the details of a pane: the rows on the right get the cursor, and h or
-# esc comes back. L links a plan, a task or Jira keys. tab marks rows; D cancels the plans
+# l or o moves into the details, and h or esc
+# comes back. L links a plan, a task, Jira keys or a URL. tab marks rows; D cancels the plans
 # of the marked rows, or of the row under the cursor when no row has a mark.
 PICK_ACTIONS = {
-    "l": "details", "o": "details", "J": "jira", "n": "note", "L": "link", "r": "refresh",
+    "l": "details", "o": "details", "J": "open-link", "n": "note", "L": "link", "r": "refresh",
     "D": "cancel", "d": "docs",
 }  # fmt: skip
 PICK_HELP = (
-    (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"), ("esc", "back"),
-     ("q", "quit")),
-    (("tab", "mark"), ("J", "jira"), ("n", "note"), ("L", "link"), ("D", "cancel plan(s)"),
+    (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"),
+     ("esc", "back"), ("q", "quit")),
+    (("tab", "mark"), ("J", "open link"), ("n", "note"), ("L", "link"), ("D", "cancel plan(s)"),
      ("r", "refresh"), ("d", "docs")),
 )  # fmt: skip
 DOCS_ACTIONS = {"l": "open", "o": "open", "y": "copy", "n": "note", "c": "cancelled", "h": "back"}
@@ -1441,10 +1472,10 @@ CANCEL_REASON = "Cancelled in the sessions popup"
 CANCEL_LIST_CAP = 12  # plans named in the confirm list before "and N more"
 NOTIFY_MS = 3000  # how long a message stays in the tmux status line
 PLAN_GROUP = "Plans without a live pane"
-DETAIL_ACTIONS = {"l": "open", "o": "open", "y": "copy", "h": "back"}
+DETAIL_ACTIONS = {"o": "open", "y": "copy", "h": "back"}
 SELECTED_BACKGROUND = "#45475a"  # the marked rows in the details (tab)
 DETAILS_HELP = (
-    (("j/k", "move"), ("enter/l", "open"), ("y", "copy"), ("tab", "mark"), ("h", "back"),
+    (("j/k", "move"), ("enter/o", "open"), ("y", "copy"), ("tab", "mark"), ("h", "back"),
      ("/", "search"), ("q", "quit")),
 )  # fmt: skip
 CHOOSE_HELP = (
@@ -1768,8 +1799,8 @@ class Picker:
                 elif key == "details":
                     if self.details(entry) != "back":
                         return 0  # q closed the popup, or the pane row jumped
-                elif key == "jira":
-                    self.open_jira(entry)
+                elif key == "open-link":
+                    self.open_link(entry)
                 elif key == "note":
                     self.open_note(entry)
                 elif key == "link" and plan_row:
@@ -1777,6 +1808,14 @@ class Picker:
                 elif key == "link":
                     if self.relink(entry):
                         self.load()
+                        position = next(
+                            (
+                                i
+                                for i, row in enumerate(self.rows, 1)
+                                if row and row["pane"] == entry["pane"]
+                            ),
+                            self.stop(position),
+                        )
                 elif key == "cancel":
                     if self.cancel(chosen):
                         self._docs = None
@@ -2138,14 +2177,17 @@ class Picker:
         else:
             self.notify(f"Copied {len(items)} rows")
 
-    def open_jira(self, entry: dict[str, Any]) -> None:
+    def open_link(self, entry: dict[str, Any]) -> None:
+        if urls := entry.get("urls"):
+            self.open(urls[0]["url"])
+            return
         keys = [item["key"] for item in entry.get("jira") or [] if item.get("key")]
         if not keys:
             plan_row = entry.get("kind") == "plan"
             self.notify(
-                "No Jira keys for this plan"
+                "No link for this plan"
                 if plan_row
-                else "No Jira keys for this pane; add one with L"
+                else "No link for this pane · press L to add one"
             )
             return
         site = self.jira_settings["site"]
@@ -2178,7 +2220,7 @@ class Picker:
         self.open(url)
 
     def relink(self, entry: dict[str, Any]) -> bool:
-        """Pick a plan or plan/task, clear the manual link, or type Jira keys to add them."""
+        """Pick a plan or task, or enter Jira keys or a web URL."""
         pane = self.panes.get(entry["pane"])
         if pane is None:
             return False
@@ -2193,7 +2235,9 @@ class Picker:
             ]
         options = [
             "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse", "--print-query",
-            "--header", "enter link · type Jira keys and press enter to add them · esc back",
+            "--header",
+            f"{entry['target']}  {entry['name']}\n"
+            "select plan/task, type Jira keys, or paste URL · enter save · esc back",
             "--prompt", "link> ", "--border-label", " link ",
         ]  # fmt: skip
         code, out = fzf(lines, options, self.fzf_runner)
@@ -2209,7 +2253,10 @@ class Picker:
             if jira_cache.KEY.match(word) and (not projects or word.rsplit("-", 1)[0] in projects)
         ]
         try:
-            if keys and len(keys) == len(words):
+            if query.lower().startswith(("http://", "https://")):
+                link_session(self.hub, None, pane=pane, url=query)
+                self.notify("Saved link · press J to open")
+            elif keys and len(keys) == len(words):
                 link_session(self.hub, None, jira=keys, pane=pane)
             elif choice == CLEAR_CHOICE:
                 link_session(self.hub, None, clear=True, pane=pane)
@@ -2217,6 +2264,8 @@ class Picker:
                 plan, _, task = choice.partition("/")
                 link_session(self.hub, plan, task or None, pane=pane)
             else:
+                if query:
+                    self.notify("Select a plan or task, enter Jira keys, or paste a web URL")
                 return False
         except ValueError as exc:
             self.notify(str(exc))

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -229,6 +230,19 @@ def test_codex_prefix_falls_back_to_the_title_marker() -> None:
     pane = Pane("%9", "1:1.1", "w", "codex", "/", f"codex | x | {CODEX[:29]}...")
     assert pane.codex_prefix == CODEX[:29]
     assert Pane("%9", "1:1.1", "w", "codex", "/", "codex").codex_prefix is None
+
+
+@pytest.mark.parametrize(
+    ("title", "name"),
+    [
+        ("Ready | Review release notes | project", "Review release notes"),
+        ("Working | Tasks 0/2 | Fix | picker ⠦ project", "Fix | picker"),
+        ("Ready", "Ready"),
+    ],
+)
+def test_codex_pane_uses_the_conversation_title(title: str, name: str) -> None:
+    pane = replace(parse_panes(PANES)[1], title=f"codex | {title} | {CODEX[:29]}...")
+    assert pane.name == name
 
 
 def _marker_line(command: str, marker: str, claude: str = "", codex: str = "") -> str:
@@ -650,7 +664,11 @@ def test_enter_jumps_to_the_pane_and_removes_the_previews(
     argv, lines = fzf.calls[0]
     binds = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--bind"]
     assert "--no-input" in argv and "--expect" not in argv
-    assert {"enter:print()+accept", "J:print(jira)+accept", "D:print(cancel)+accept"} <= set(binds)
+    assert {
+        "enter:print()+accept",
+        "J:print(open-link)+accept",
+        "D:print(cancel)+accept",
+    } <= set(binds)
     assert f"j:down+transform:{skip_script('down')}" in binds  # past the group line
     assert "load:pos(1)" in binds  # no pane under the popup
     # tab marks and moves like j and k, so it never stops on the group line
@@ -695,12 +713,12 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     )  # fmt: skip
     opener = Recorder()
     fzf = FakeFzf(
-        (0, "details\n%3\tx\n"),  # l on the codex pane
-        (0, "open\n4\tx\n"),  # l on the page row
+        (0, "details\n%3\tx\n"),  # l on the Codex pane
+        (0, "open\n4\tx\n"),  # o on the page row
         (0, "\n3\tx\n5\tx\n"),  # enter with the Jira and Artifact rows marked
         (0, "open\n0\tx\n1\tx\n"),  # the plan and task rows share one note
         (0, "back\n2\tx\n"),  # h
-        (0, "jira\n%3\tx\n"),
+        (0, "open-link\n%3\tx\n"),  # J opens Jira on a pane without a saved URL
         (0, "PLATFORM-7\tx\n"),
         (0, "note\n%3\tx\n"),
         (130, ""),
@@ -717,6 +735,7 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     assert argv[argv.index("--pointer") + 1] == "" and argv[argv.index("--marker") + 1] == ""
     binds = _binds(argv)
     assert {"h:print(back)+accept", "y:print(copy)+accept", "q:print(quit)+accept"} <= set(binds)
+    assert "o:print(open)+accept" in binds and not any(bind.startswith("l:") for bind in binds)
     assert f"j:down+transform:{skip_script('down')}" in binds
     assert f"k:up+transform:{skip_script('up')}" in binds
     assert "q:abort" not in binds and "load:pos(1)" in binds
@@ -875,6 +894,50 @@ def test_shift_l_links_a_task_adds_typed_jira_keys_and_clears(
     assert cleared is not None and cleared["plan"] is None
     preview = plain(fzf.previews[1]["%0"])
     assert "plan     shared-plan" not in preview or "guess" in preview
+
+
+def test_shift_l_saves_urls_and_j_opens_the_latest_after_reopening(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    record = _codex_record()
+    del record["urls"]  # Existing session records predate saved URLs.
+    write_link(record)
+    pull = "https://github.com/example/repo/pull/42?diff=split#files"
+    issue = "https://github.com/example/repo/issues/40"
+    tmux = FakeTmux()
+    fzf = FakeFzf(
+        (0, "link\n%3\tx\n"),
+        (1, f"{issue}\n"),
+        (0, "link\n%3\tx\n"),
+        (1, f"{pull}\n"),
+        (0, "link\n%3\tx\n"),
+        (1, "https://[\n"),
+        (130, ""),
+    )
+    Picker(hub, runner=tmux, fzf_runner=fzf).run()
+    saved = read_link("codex", CODEX)
+    assert saved is not None
+    assert [item["url"] for item in saved["urls"]] == [pull, issue]
+    assert saved["sources"] == record["sources"]
+    assert saved["artifacts"] == record["artifacts"]
+    assert _said(tmux, "Saved link · press J to open")
+    assert _said(tmux, "Paste a complete http:// or https:// URL")
+
+    opener = Recorder()
+    fzf = FakeFzf(
+        (0, "open-link\n%0\tx\n"),  # the selected pane has no saved links
+        (0, "open-link\n%3\tx\n"),
+        (0, "details\n%3\tx\n"),
+        (0, "back\n"),
+        (130, ""),
+    )
+    Picker(hub, runner=tmux, fzf_runner=fzf, open_runner=opener).run()
+    assert [call[1] for call in opener.calls] == [pull]
+    assert _said(tmux, "No link for this pane · press L to add one")
+    assert "J:clear-selection+print(open-link)+accept" in _binds(fzf.calls[0][0])
+    assert "Saved links" in plain(fzf.previews[0]["%3"])
+    assert pull in plain(fzf.calls[3][1])
+    assert issue in plain(fzf.calls[3][1])
 
 
 def test_r_refreshes_jira_now_and_redraws_the_previews(
@@ -1283,6 +1346,7 @@ def test_marked_rows_use_multi_and_only_d_keeps_the_marks(
     # The last bind of a key wins: the other keys clear the marks, so fzf prints the cursor row.
     assert binds.index("enter:clear-selection+print()+accept") > binds.index("enter:print()+accept")
     assert "l:clear-selection+print(details)+accept" in binds
+    assert "o:clear-selection+print(details)+accept" in binds
     assert "D:clear-selection+print(cancel)+accept" not in binds
     assert "tab" in plain(argv[argv.index("--footer") + 1])
 

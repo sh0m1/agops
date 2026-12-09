@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 MODEL_ENV = "AGOPS_MODEL"
 HOME_ENV = "AGOPS_HOME"
@@ -124,6 +125,7 @@ def new_link(agent: str, session: str) -> dict[str, Any]:
         "sources": {},
         "pages": [],
         "artifacts": [],
+        "urls": [],
         "files": [],
         "jira": [],
         "started_at": now,
@@ -197,6 +199,20 @@ def remove_jira(record: dict[str, Any], keys: list[str] | None = None) -> dict[s
         entry for entry in record.get("jira") or [] if drop and entry.get("key") not in drop
     ]
     return record
+
+
+def add_url(record: dict[str, Any], url: str) -> None:
+    """Save a web link at the top of the session's list."""
+    try:
+        parsed = urlsplit(url)
+        valid = parsed.scheme in {"http", "https"} and parsed.hostname
+    except ValueError:
+        valid = False
+    if not valid or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        raise ValueError("Paste a complete http:// or https:// URL")
+    kept = [entry for entry in record.get("urls") or [] if entry.get("url") != url]
+    added = {"url": url, "at": datetime.now(UTC).isoformat(timespec="microseconds")}
+    record["urls"] = [added, *kept[: LINK_LIST_LIMIT - 1]]
 
 
 def write_link(record: dict[str, Any]) -> Path:

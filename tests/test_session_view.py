@@ -121,7 +121,14 @@ class FakeTmux:
         out = ""
         if args[:2] == ["list-panes", "-a"]:
             if args[3] == PANE_FORMAT:
-                out = self.panes + "\n"
+                out = "".join(
+                    "\t".join(
+                        (fields := line.split(chr(9)))[:9]
+                        + [self.markers.get(fields[0], fields[9])]
+                    )
+                    + "\n"
+                    for line in self.panes.splitlines()
+                )
             elif args[3] == MARKER_FORMAT:
                 out = "".join(
                     "\t".join(
@@ -706,6 +713,20 @@ def test_dry_run_writes_one_preview_per_pane_and_prunes_stale_labels(
     assert result["lines"][1].endswith("shared-plan/first · PLATFORM-7")
     assert tmux.labels == {"%3": "shared-plan/first · PLATFORM-7"}  # %4 is not an agent pane
     assert pick_env == [["PLATFORM-7"]]  # a missing cache entry refreshes in the background
+
+
+def test_picker_backfills_the_marker_of_a_codex_pane_before_it_lists_panes(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    # Codex in a plain folder: no tmux-agent-status option, no title marker, no hook marker.
+    panes = _line("%5", "0:3.1", "codex", "codex", "/w/e", "Check things | user", *[""] * 4)
+    record = new_link("codex", CODEX)
+    record.update(cwd="/w/e", updated_at="2026-11-27T10:00:00Z")
+    write_link(record)
+    tmux = FakeTmux(panes)
+    result = Picker(hub, runner=tmux).dry_run()
+    assert tmux.markers == {"%5": f"codex:{CODEX}"}
+    assert result["lines"][0].startswith("0:3.1  codex ")
 
 
 def test_enter_jumps_to_the_pane_and_removes_the_previews(

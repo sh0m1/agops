@@ -1725,8 +1725,10 @@ class Picker:
     def load(self, refresh: str = "background", *, previews: bool = True) -> None:
         """Read the panes, links, hub and caches, then prepare the requested previews."""
         self.view = SessionView(self.hub, self.runner)  # a cancel changes the plans
-        panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
         records = list_links()
+        # A Codex pane often has no marker until this sets one; without it the pane is hidden.
+        backfill_markers(records, self.runner)
+        panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
         self.panes = {pane.pane: pane for pane in panes}
         entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
         plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])

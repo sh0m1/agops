@@ -630,6 +630,11 @@ calls with an Artifact URL in `~/.local/state/agops/artifacts.jsonl`. `AGOPS_STA
 the index directory. It finds the plan from a known `agops-plan` meta tag first, then the session's
 link. The index is never pruned. `agops sessions pick --dry-run` reports `docs_ms` for the docs load.
 
+Press `a` in the picker to open Needs attention. It shows Codex prompts, plan approvals and
+blocked tasks. Codex needs the `activity` terminal title item to show prompts. The preview
+shows the latest checkpoint and its evidence. The picker restores the search and selection
+when you refresh or return from details or Needs attention.
+
 The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no
 target), or on `sessions pick --pane P`. Below the panes, the group "Plans without a live pane"
 lists each open plan that no pane shows, by last activity, newest first, with the date; `j`/`k` skip the group line, and the preview of a plan

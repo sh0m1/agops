@@ -21,6 +21,13 @@ def parse_time(value: str) -> datetime:
 
 
 @dataclass
+class Checkpoint:
+    at: str
+    summary: str | None
+    evidence: list[str]
+
+
+@dataclass
 class TaskState:
     status: str = "ready"
     owner: str | None = None
@@ -33,6 +40,7 @@ class TaskState:
     model: str | None = None
     tier: str | None = None
     tier_override: bool = False
+    checkpoint: Checkpoint | None = None
 
     def actively_claimed(self, now: datetime | None = None) -> bool:
         if self.status != "claimed" or not self.lease_until:
@@ -122,6 +130,12 @@ class State:
             task.summary = payload.get("summary")
             task.evidence.extend(payload.get("evidence", []))
             task.lease_until = payload.get("lease_until", task.lease_until)
+            if occurred_at and (
+                task.checkpoint is None or parse_time(occurred_at) >= parse_time(task.checkpoint.at)
+            ):
+                task.checkpoint = Checkpoint(
+                    occurred_at, payload.get("summary"), list(payload.get("evidence", []))
+                )
             return
         if kind == "task_blocked":
             task.status = "blocked"

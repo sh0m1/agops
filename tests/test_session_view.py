@@ -1380,7 +1380,7 @@ def test_esc_goes_from_search_to_normal_mode_then_clears_then_closes(
         "FZF_TOTAL_COUNT": "5",
     }
     done = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
-    assert done.stdout == expected.format(keys="j,k,g,G,q,/,i,l,o,J,n,L,r,D,d") + "\n"
+    assert done.stdout == expected.format(keys="j,k,g,G,q,/,i,l,o,J,n,L,r,a,D,d") + "\n"
 
 
 def test_todo_text_drops_link_syntax_and_the_plan_link() -> None:
@@ -2109,3 +2109,118 @@ def test_session_files_have_their_own_section(tmp_path: Path) -> None:
     assert lines[-1].endswith("gone.md (missing)")
     item = next(item for line, item in rows if line.endswith("  pkg-B.md"))
     assert item is not None and (item.kind, item.target) == ("path", str(kept))
+
+
+@pytest.mark.parametrize(
+    ("title", "name", "status"),
+    [
+        ("codex | Review pilot", "Review pilot", None),
+        ("codex | Ready | Review pilot | project", "Review pilot", "Ready"),
+        ("codex | Working | Tasks 0/2 | Review | pilot ⠋ project", "Review | pilot", "Working"),
+        ("codex | Waiting | project", "codex", "Waiting"),
+        (
+            "[ ! ] Action Required | codex | Review pilot | project",
+            "Review pilot",
+            "Action Required",
+        ),
+        (
+            "[ . ] Action Required | codex | Tasks 1/2 | Review pilot | project",
+            "Review pilot",
+            "Action Required",
+        ),
+    ],
+)
+def test_codex_title_separates_the_conversation_from_activity(
+    title: str, name: str, status: str | None
+) -> None:
+    pane = replace(parse_panes(PANES)[1], title=f"{title} | {CODEX[:29]}...")
+    assert pane.name == name and pane.codex_heading[1] == status
+    assert pane.session == CODEX[:29]
+
+
+def test_attention_joins_explicit_input_approvals_and_approved_blockers(
+    hub: Hub, plan_file: Path, pick_env: list[list[str]], project_paths: tuple[Path, Path, Path]
+) -> None:
+    hub.approve_plan("shared-plan")
+    hub.claim_task("shared-plan", "first", "codex", CODEX, project_paths[0])
+    hub.block_task("shared-plan", "first", "codex", CODEX, "Waiting on access")
+    plan = plan_file.read_text()
+    plan_file.write_text(plan.replace("First task", "Draft task title"))
+    hub.draft_plan(plan_file, "codex", CODEX)
+    plan_file.write_text(
+        plan.replace("shared-plan", "draft-plan").replace("Shared plan", "Draft plan")
+    )
+    hub.draft_plan(plan_file, "codex", CODEX)
+    panes = PANES.replace(
+        "codex | fixing things", "[ . ] Action Required | codex | Review pilot | widgets"
+    )
+    tmux = FakeTmux(panes)
+    fzf = FakeFzf((0, "attention\n%0\tx\n"), (0, "0\tCodex needs input\n"))
+    picker = Picker(hub, runner=tmux, fzf_runner=fzf)
+    assert picker.run() == 0
+    assert [label for label, _ in picker.attention] == [
+        "Codex needs input · 0:2.1 · Review pilot",
+        "Approve revision 1 · Draft plan",
+        "Approve revision 2 · Shared plan",
+        "Blocked · Shared plan / First task · Waiting on access",
+    ]
+    assert ["tmux", "select-pane", "-t", "%3"] in tmux.calls
+    tmux.panes = panes.replace("[ . ] Action Required | codex", "codex | Waiting")
+    try:
+        picker.load()
+        assert len(picker.attention) == 3
+    finally:
+        picker.cleanup()
+
+
+def test_checkpoint_uses_the_linked_task_and_the_latest_event_for_the_plan(
+    hub: Hub, project_paths: tuple[Path, Path, Path]
+) -> None:
+    hub.approve_plan("shared-plan")
+    cwd = project_paths[0]
+    hub.claim_task("shared-plan", "first", "codex", CODEX, cwd)
+    hub.checkpoint_task("shared-plan", "first", "codex", CODEX, "Old progress", [])
+    url = "https://example.com/evidence"
+    hub.checkpoint_task("shared-plan", "first", "codex", CODEX, "First progress", [url])
+    hub.complete_task("shared-plan", "first", "codex", CODEX, "First done", ["Tests passed"])
+    view = SessionView(hub)
+    [plan] = view.enrich(view.plan_entries([]))
+    assert plan["next_action"] == "Second task"
+    hub.claim_task("shared-plan", "second", "codex", CODEX, cwd)
+    hub.checkpoint_task("shared-plan", "second", "codex", CODEX, "Second progress", [])
+    view = SessionView(hub)
+    pane = parse_panes(PANES)[1]
+    entry = view.entry(pane, _codex_record())
+    [linked, plan] = view.enrich([entry, *view.plan_entries([])])
+    assert linked["checkpoint"]["summary"] == "First progress"
+    assert linked["checkpoint"]["evidence"] == [url]
+    assert plan["checkpoint"]["summary"] == "Second progress"
+    assert any(
+        item and item.kind == "url" and item.target == url for _, item in detail_rows(linked)
+    )
+
+
+def test_link_picker_ranks_the_conversation_title_then_the_project(
+    hub: Hub, pick_env: list[list[str]]
+) -> None:
+    panes = PANES.replace(
+        "codex | fixing things", "codex | Working | Billing production service | widgets"
+    )
+    fzf = FakeFzf((130, ""))
+    picker = Picker(hub, runner=FakeTmux(panes), fzf_runner=fzf)
+    try:
+        picker.load()
+        plans = _plans()
+        best = plans["billing-production-service"]
+        plans["billing-project-match"] = replace(
+            best, id="billing-project-match", projects=frozenset({"acme-network"})
+        )
+        picker.view._plans = plans
+        entry = next(row for row in picker.entries if row["agent"] == "codex")
+        entry["project"] = "acme-network"
+        assert not picker.relink(entry)
+        choices = fzf.calls[0][1].splitlines()
+        assert choices[1].startswith("billing-project-match\t")
+        assert choices[3].startswith("billing-production-service\t")
+    finally:
+        picker.cleanup()

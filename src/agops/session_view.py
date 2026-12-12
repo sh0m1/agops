@@ -21,10 +21,12 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from yaml import YAMLError
 
@@ -47,7 +49,7 @@ from .sessions import (
     write_link,
 )
 from .state import PlanState, State, load_plan, load_state, load_yaml, parse_time
-from .views import task_status
+from .views import collapse, task_status
 
 if TYPE_CHECKING:
     from .hub import Hub
@@ -91,9 +93,10 @@ PANE_FORMAT = "\t".join(
     )
 )
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
-CODEX_ACTIVITY = frozenset({"Starting", "Ready", "Working", "Waiting", "Thinking"})
-CODEX_PROGRESS = re.compile(r"^Tasks \d+/\d+ \| ")
-CODEX_SPINNER = re.compile(r" (?:● )?[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] | ● ")
+CODEX_ACTION = re.compile(r"^(?:● )?\[ [!.] \] Action Required(?: \| |$)")
+CODEX_STATES = frozenset({"Starting", "Ready", "Working", "Waiting", "Thinking"})
+CODEX_PROGRESS = re.compile(r"Tasks \d+/\d+")
+CODEX_ACTIVITY = re.compile(r" (?:(?:● )?[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]|●) ")
 LABEL_OPTION = "@agops_link"
 MARKER_FORMAT = "\t".join(
     f"#{{{name}}}"
@@ -179,25 +182,42 @@ class Pane:
         marker = self.marker
         return marker[1] if marker and marker[0] == self.agent else None
 
+    @cached_property
+    def codex_heading(self) -> tuple[str, str | None]:
+        title = CODEX_MARKER.sub("", self.title)
+        action = CODEX_ACTION.match(title)
+        if action:
+            title = title[action.end() :]
+        status = "Action Required" if action else None
+        prefix = "codex | "
+        if not title.startswith(prefix):
+            return (title if action else self.title) or self.window, status
+
+        payload = title.removeprefix(prefix)
+        # Activity sits between the conversation and the project in our title layout.
+        activity = list(CODEX_ACTIVITY.finditer(payload))
+        if activity:
+            separator = activity[-1]
+            payload = payload[: separator.start()] + " | " + payload[separator.end() :]
+        first, _, rest = payload.partition(" | ")
+        if first in CODEX_STATES and (rest or not self.codex_prefix):
+            status, payload = status or first, rest
+        elif not action:
+            return payload or self.window, status  # older codex | title | session layout
+        first, _, rest = payload.partition(" | ")
+        if CODEX_PROGRESS.fullmatch(first):
+            payload = rest
+        conversation, _, _ = payload.rpartition(" | ")
+        return conversation.strip() or self.window, status
+
     @property
     def name(self) -> str:
         """A short human name: the Claude session title, else the pane title, else the window."""
         if self.claude_title:
             return self.claude_title
+        if self.agent == "codex":
+            return self.codex_heading[0]
         title = self.title
-        if self.agent == "codex" and title.startswith("codex | "):
-            payload = CODEX_MARKER.sub("", title).removeprefix("codex | ")
-            first, _, rest = payload.partition(" | ")
-            if first in CODEX_ACTIVITY and rest:
-                # The activity is first. A spinner can replace the separator before the project.
-                conversation = CODEX_PROGRESS.sub("", rest, count=1)
-                project_separator = list(CODEX_SPINNER.finditer(conversation))
-                if project_separator:
-                    title = conversation[:project_separator[-1].start()]
-                else:
-                    title = conversation.rsplit(" | ", 1)[0]
-            else:
-                title = payload
         # Claude Code prefixes its pane title with a status glyph.
         title = re.sub(r"^[^\w(\[]+\s*", "", title).strip()
         return title or self.window
@@ -316,6 +336,8 @@ class PlanInfo:
     words: frozenset[str]
     last_activity: str | None = None
     created: str | None = None
+    approval_revision: int | None = None
+    approved_tasks: dict[str, str] | None = None
 
 
 def local_time(value: str | None) -> datetime | None:
@@ -354,15 +376,27 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
                     projects.add(str(task["project"]))
         title = str(summary.get("title") or plan.get("title") or "")
         plan_state = plan_states.get(plan_id)
+        status = summary["status"]
+        approval_revision = None
+        if status == "draft":
+            approval_revision = summary["latest_revision"]
+        elif status == "active":
+            approval_revision = summary["pending_revision"]
+        approved_tasks = None
+        if approval_revision and status == "active":
+            approved = load_plan(hub.root, plan_id, summary["approved_revision"])
+            approved_tasks = {task["id"]: task["title"] for task in approved["tasks"]}
         infos[plan_id] = PlanInfo(
             id=plan_id,
             title=title,
-            status=str(summary.get("status") or ""),
+            status=status,
             projects=frozenset(projects),
             tasks=tasks,
             words=frozenset(tokens(plan_id) | tokens(title)),
             last_activity=plan_state.last_event_at if plan_state else None,
             created=plan_state.first_event_at if plan_state else None,
+            approval_revision=approval_revision,
+            approved_tasks=approved_tasks,
         )
     return infos
 
@@ -468,6 +502,20 @@ class SessionView:
             self._projects[cwd] = project
         return self._projects[cwd]
 
+    @cached_property
+    def states(self) -> dict[str, PlanState]:
+        return load_state(self.hub.root).plans
+
+    def blockers(self, info: PlanInfo) -> Iterable[tuple[str, str, str]]:
+        plan = self.states.get(info.id)
+        if info.status != "active" or plan is None:
+            return
+        tasks = info.tasks if info.approved_tasks is None else info.approved_tasks
+        for task_id, title in tasks.items():
+            state = plan.tasks.get(task_id)
+            if state and state.status == "blocked":
+                yield task_id, title, state.reason or "Blocked"
+
     def entry(self, pane: Pane, record: dict[str, Any] | None) -> dict[str, Any]:
         """One pane joined with its record, or with a guess when no plan is linked."""
         record = resolve_link(dict(record)) if record else None
@@ -482,6 +530,7 @@ class SessionView:
             "agent": pane.agent,
             "session": (record or {}).get("session") or pane.session,
             "name": pane.name,
+            "agent_status": pane.codex_heading[1] if pane.agent == "codex" else None,
             "cwd": pane.cwd,
             "project": project,
             "linked": record is not None,
@@ -573,13 +622,18 @@ class SessionView:
             todos, _ = bridge.todo_list()
         except (OSError, ValueError):
             todos = None
-        state = load_state(self.hub.root)
+        first_ready: dict[str, str] = {}
+        if any(
+            entry.get("kind") == "plan" and entry["plan_status"] == "active" for entry in entries
+        ):
+            for ready in self.hub.ready_tasks():
+                first_ready.setdefault(ready["plan_id"], ready["title"])
         try:
             projects = jira_settings()["projects"]
         except (OSError, ValueError):
             projects = []
         for plan_id, linked_entries in by_plan.items():
-            plan_state = state.plans.get(plan_id) or PlanState(plan_id)
+            plan_state = self.states.get(plan_id) or PlanState(plan_id)
             info = self.plans.get(plan_id)
             tasks = plan_tasks(info, plan_state) if info else []
             completed = sum(task["status"] == "completed" for task in tasks)
@@ -619,6 +673,24 @@ class SessionView:
                 task = plan_state.tasks.get(entry.get("task") or "")
                 entry["task_status"] = task.status if task else None
                 entry["task_owner"] = task.owner if task else None
+                task_id = entry.get("task")
+                checkpoints = (
+                    (key, task_state.checkpoint)
+                    for key, task_state in plan_state.tasks.items()
+                    if task_state.checkpoint and (task_id is None or key == task_id)
+                )
+                latest = max(checkpoints, key=lambda item: parse_time(item[1].at), default=None)
+                if latest:
+                    entry["checkpoint"] = {"task": latest[0], **asdict(latest[1])}
+                if entry.get("kind") == "plan" and info is not None:
+                    if plan_id in first_ready:
+                        entry["next_action"] = first_ready[plan_id]
+                    elif blocked := next(self.blockers(info), None):
+                        entry["next_action"] = f"{blocked[1]} · {blocked[2]}"
+                    elif info.approval_revision is not None:
+                        entry["next_action"] = f"Approve revision {info.approval_revision}"
+                    else:
+                        entry["next_action"] = "No ready task"
                 if overview and info is not None:
                     entry.update(
                         tasks=tasks, plan_progress=progress,
@@ -805,6 +877,8 @@ def pane_heading(entry: dict[str, Any], color: bool = False) -> list[str]:
             meta.append(paint("muted", f"{done}/{len(tasks)} tasks done"))
         return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
     meta = [paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])]
+    if status := entry.get("agent_status"):
+        meta.append(paint("yellow" if status == "Action Required" else "muted", status))
     meta += [paint("muted", part) for part in (entry["target"], entry["pane"])]
     if entry.get("session"):
         meta.append(paint("muted", str(entry["session"])[:8]))
@@ -862,6 +936,27 @@ def detail_rows(
         return paint("muted", text)
 
     rows: list[Row] = []
+    if next_action := entry.get("next_action"):
+        rows.append((label("next") + collapse(next_action), None))
+    if checkpoint := entry.get("checkpoint"):
+        moment = local_time(checkpoint["at"])
+        when = moment.strftime("%Y-%m-%d %H:%M") if moment else checkpoint["at"]
+        rows.append((label("last work") + f"{when} · {checkpoint['task']}", None))
+        if checkpoint["summary"]:
+            rows.append((" " * 9 + collapse(checkpoint["summary"]), None))
+        for evidence in checkpoint["evidence"]:
+            path = Path(evidence)
+            kind = "none"
+            try:
+                url = urlsplit(evidence)
+                if url.scheme in {"http", "https"} and url.hostname:
+                    kind = "url"
+                elif path.is_absolute() and path.exists():
+                    kind = "path"
+            except (OSError, ValueError):
+                pass
+            line = label("evidence") + collapse(evidence)
+            rows.append((line, DetailItem(kind, evidence, evidence, (line,))))
     plan = entry.get("plan")
     cancelled = entry.get("cancelled_plan")  # the pages and Artifacts below came from it
     note_hint = hint("enter opens the plan note in the vault; y copies the id")
@@ -1539,7 +1634,7 @@ def doc_preview(doc: dict[str, Any], docs: list[dict[str, Any]], color: bool = F
 # of the marked rows, or of the row under the cursor when no row has a mark.
 PICK_ACTIONS = {
     "l": "details", "o": "details", "J": "open-link", "n": "note", "L": "link", "r": "refresh",
-    "D": "cancel", "d": "docs",
+    "a": "attention", "D": "cancel", "d": "docs",
 }  # fmt: skip
 PICK_HELP = (
     (("j/k", "move"), ("enter", "jump"), ("l", "details"), ("/", "search"),
@@ -1564,6 +1659,7 @@ CANCEL_REASON = "Cancelled in the sessions popup"
 CANCEL_LIST_CAP = 12  # plans named in the confirm list before "and N more"
 NOTIFY_MS = 3000  # how long a message stays in the tmux status line
 PLAN_GROUP = "Plans without a live pane"
+PICK_FIELDS = ("--delimiter", "\t", "--with-nth", "2..", "--no-sort")
 DETAIL_ACTIONS = {"o": "open", "y": "copy", "h": "back"}
 SELECTED_BACKGROUND = "#45475a"  # the marked rows in the details (tab)
 DETAILS_HELP = (
@@ -1709,6 +1805,7 @@ class Picker:
         self.jira: dict[str, dict[str, Any]] = {}
         self.preview_dir: Path | None = None
         self.status: str | None = None  # the last message, for the header of the next list
+        self.attention: list[tuple[str, dict[str, Any]]] = []
         self._jira_settings: dict[str, Any] | None = None
         self._docs: list[dict[str, Any]] | None = None
         self.show_cancelled = False
@@ -1735,6 +1832,7 @@ class Picker:
         self.view.enrich([*entries, *plans], cache_docs=True, overview=True)
         self.entries, self.plan_rows = entries, plans
         self.rows = [*entries, *([None, *plans] if plans else [])]
+        self.attention = self.attention_items()
         set_labels(self.entries, self.runner, prune=True)
         shown = [row for row in self.rows if row]
         keys = [item["key"] for entry in shown for item in entry.get("jira") or []]
@@ -1772,7 +1870,7 @@ class Picker:
             (
                 entry["target"],
                 plan_date(entry) if entry.get("kind") == "plan" else entry["agent"],
-                entry["name"].replace("\t", " ")[:44],
+                collapse(" · ".join(filter(None, (entry.get("agent_status"), entry["name"]))), 44),
                 entry["label"] or "-",
             )
             for entry in shown
@@ -1839,6 +1937,54 @@ class Picker:
         code, out = fzf(lines, options, self.fzf_runner)
         return [line.split("\t", 1)[0] for line in out if line] if code == 0 else []
 
+    def attention_items(self) -> list[tuple[str, dict[str, Any]]]:
+        prompts = [
+            (f"Codex needs input · {row['target']} · {row['name']}", row)
+            for row in self.entries
+            if row.get("agent_status") == "Action Required"
+        ]
+        approvals = []
+        blockers = []
+        for info in self.view.plans.values():
+            if info.status not in OPEN_STATUSES:
+                continue
+            entry = plan_entry(info)
+            if info.approval_revision is not None:
+                approvals.append(
+                    (f"Approve revision {info.approval_revision} · {info.title}", entry)
+                )
+            for _, title, reason in self.view.blockers(info):
+                blockers.append((f"Blocked · {info.title} / {title} · {reason}", entry))
+        return prompts + approvals + blockers
+
+    def open_attention(self) -> bool:
+        """Open an attention item. Return true when the picker should close."""
+        self.load()
+        if not self.attention:
+            self.notify("Nothing needs attention")
+            return False
+        lines = [f"{i}\t{collapse(title)}" for i, (title, _) in enumerate(self.attention)]
+        help_text = key_help(((("enter", "open"), ("esc", "back"), ("q", "quit")),))
+        options = [
+            *PICK_FIELDS, "--layout", "reverse", "--wrap", "--prompt", "/",
+            "--border-label", " needs attention ", "--border", "rounded",
+            *vim_options({}, "list", help_text, quit="quit"),
+        ]  # fmt: skip
+        code, out = fzf(lines, options, self.fzf_runner)
+        if code != 0 or not out:
+            return False
+        item = out[0].split("\t", 1)[0]
+        if item == "quit":
+            return True
+        if item.isdigit() and int(item) < len(self.attention):
+            entry = self.attention[int(item)][1]
+            if entry.get("kind") == "plan":
+                self.open_note(entry)
+            else:
+                self.jump(entry)
+                return True
+        return False
+
     def run(self) -> int:
         """Open an interactive picker, with a fallback for terminals without curses."""
         if sys.stdin.isatty() and sys.stdout.isatty():
@@ -1866,15 +2012,16 @@ class Picker:
                 if not self.rows:
                     self.notify("No Claude Code or Codex panes and no open plans")
                     return 0
+                help_rows = (*PICK_HELP, (("a", f"attention ({len(self.attention)})"),))
                 options = [
-                    "--delimiter", "\t", "--with-nth", "2..", "--layout", "reverse",
-                    "--no-sort", "--cycle", "--multi", "--prompt", "/", "--border=none",
+                    *PICK_FIELDS, "--layout", "reverse",
+                    "--cycle", "--multi", "--prompt", "/", "--border=none",
                     "--color", f"selected-bg:{SELECTED_BACKGROUND}", "--ellipsis", "\u2026",
                     "--preview",
                     f"cat {shlex.quote(str(self.preview_dir))}/{{1}}.txt 2>/dev/null",
                     "--preview-window", "right,60%,wrap,border-left",
                     *vim_options(
-                        PICK_ACTIONS, "preview", key_help(PICK_HELP), skip=True,
+                        PICK_ACTIONS, "preview", key_help(help_rows), skip=True,
                         marks_for="cancel",
                     ),
                     "--bind", f"load:pos({position})",
@@ -1892,6 +2039,10 @@ class Picker:
                     found = next((r for r in self.rows if r and r["pane"] == row_id), None)
                     if found is not None and found not in chosen:
                         chosen.append(found)
+                if key == "attention":
+                    if self.open_attention():
+                        return 0
+                    continue
                 if not chosen:
                     continue  # the group line, in a filtered list
                 entry = chosen[0]
@@ -2337,9 +2488,20 @@ class Picker:
         if pane is None:
             return False
         lines = [f"{CLEAR_CHOICE}\t(clear the manual link; claims and pages apply again)"]
-        for info in sorted(self.view.plans.values(), key=lambda info: (info.status, info.id)):
-            if info.status not in OPEN_STATUSES:
-                continue
+        words = tokens(pane.name)
+        project = entry.get("project")
+        plans = (info for info in self.view.plans.values() if info.status in OPEN_STATUSES)
+
+        def rank(info: PlanInfo) -> tuple[int, bool, str, str]:
+            overlap = len(words & info.words)
+            return (
+                -overlap if overlap >= GUESS_MIN_SHARED else 0,
+                project not in info.projects,
+                info.status,
+                info.id,
+            )
+
+        for info in sorted(plans, key=rank):
             lines.append(f"{info.id}\t{info.id}  [{info.status}] {info.title}")
             lines += [
                 f"{info.id}/{task}\t  {info.id}/{task}  {title}"

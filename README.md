@@ -167,6 +167,20 @@ bind a display-popup -E -w 90% -h 85% -T " agent sessions " "agops sessions pick
 The picker opens in normal mode, so plain letters are commands, as in vim. `/` or `i` starts a
 search. In a search, letters type text and `esc` returns to normal mode with the filter kept. A
 second `esc` clears the filter, and a third `esc` (or `q`) closes the picker.
+The picker restores the filter and selected row when you refresh or come back from a detail view.
+
+The Codex row shows its run state and conversation title. Add the `activity` item to
+`tui.terminal_title` in your Codex config to show live prompts for your input.
+
+```toml
+[tui]
+terminal_title = ["app-name", "run-state", "task-progress", "thread-name", "activity", "project-name", "session-id"]
+```
+
+Press `a` inside the picker to see Codex prompts, plan approvals, and blocked tasks. Press
+`enter` to jump to a pane or open a plan note, and `esc` to go back. The preview shows the latest
+checkpoint and its evidence. Plans without a live pane also show the next ready task or the
+reason work is waiting.
 
 The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
 is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
@@ -181,6 +195,7 @@ On a plan row, `enter` opens the plan note.
 | `J` | Open the most recently saved URL, or open Jira if there is no saved URL |
 | `n` | Open the plan note in Obsidian |
 | `L` | Link a plan, task, or Jira keys. To save a web link, paste its URL and press Enter. |
+| `a` | Open Needs attention |
 | `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `d` | Show docs from done work |

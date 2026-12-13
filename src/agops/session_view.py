@@ -251,7 +251,9 @@ def list_panes(runner: Runner | None = None) -> list[Pane]:
 
 
 def agent_panes(panes: Iterable[Pane]) -> list[Pane]:
-    return [pane for pane in panes if pane.agent and pane.session]
+    """Every pane that runs an agent. A pane with no session id stays, with no record:
+    two Codex panes in one folder get no marker, and hiding them hid live sessions."""
+    return [pane for pane in panes if pane.agent]
 
 
 def find_pane(query: str, panes: Iterable[Pane]) -> Pane | None:
@@ -882,6 +884,8 @@ def pane_heading(entry: dict[str, Any], color: bool = False) -> list[str]:
     meta += [paint("muted", part) for part in (entry["target"], entry["pane"])]
     if entry.get("session"):
         meta.append(paint("muted", str(entry["session"])[:8]))
+    else:
+        meta.append(paint("yellow", "no session id"))
     return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
 
 
@@ -1440,6 +1444,11 @@ def link_session(
             raise ValueError("--session needs --agent claude or codex")
     elif pane is not None and pane.agent and pane.session:
         agent, session = pane.agent, pane.session
+    elif pane is not None and pane.agent:
+        raise ValueError(
+            f"This {pane.agent} pane has no session id. For Codex, add \"session-id\" to "
+            "tui.terminal_title in ~/.codex/config.toml, or pass --agent and --session"
+        )
     else:
         raise ValueError(
             "No agent session found: run this in a Claude Code or Codex tmux pane, "

@@ -146,7 +146,8 @@ does not take over the pane of its parent. A session that started before the hoo
 marker at its next prompt. The Codex hook often cannot name its pane: Codex can run hooks in a
 background server with the environment of another pane. So `agops sessions` marks a pane that runs
 `codex` from the newest open Codex record with the same folder. Two Codex panes in one folder
-cannot be told apart and stay without a link.
+cannot be told apart: they still show, marked `no session id`, but have no link. Add `session-id`
+to `tui.terminal_title` (below) so each Codex pane names its own session.
 
 | Command | Use |
 |---|---|

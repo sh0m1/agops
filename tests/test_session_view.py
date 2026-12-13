@@ -41,6 +41,7 @@ from agops.session_view import (
     link_session,
     local_time,
     match_record,
+    pane_heading,
     parse_panes,
     plan_entry,
     plan_jira,
@@ -273,6 +274,20 @@ def test_marker_alone_makes_an_agent_pane_and_joins_its_record() -> None:
     assert match_record(codex, records)["session"] == CODEX
     assert match_record(claude, records[1:]) is None
     assert agent_panes([claude, codex]) == [claude, codex]
+
+
+def test_a_codex_pane_with_no_session_id_still_shows() -> None:
+    # Two Codex panes in one folder: the backfill cannot mark either, and the title has no
+    # session id. The pane must still show in the list and the picker, with no record.
+    pane = parse_panes(_marker_line("codex", ""))[0]
+    assert (pane.agent, pane.session) == ("codex", None)
+    assert agent_panes([pane]) == [pane]
+    assert match_record(pane, [new_link("codex", CODEX)]) is None
+    assert "no session id" in pane_heading(
+        {"agent": "codex", "target": "0:4.1", "pane": "%7", "name": "title", "session": None}
+    )[1]
+    with pytest.raises(ValueError, match="no session id"):
+        link_session(None, None, pane=pane)  # type: ignore[arg-type]
 
 
 def test_claude_session_option_wins_over_a_different_marker() -> None:

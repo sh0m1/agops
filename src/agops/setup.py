@@ -51,7 +51,7 @@ CLI: keep one stable session ID. Prefix every call with `AGOPS_SESSION=<id> AGOP
 
 ## Pages
 
-Make an HTML page only for plans, architecture, reviews and multi-step debugging reports, not for one-line fixes or status. Write one self-contained file with inline SVG or Mermaid and no build step. Put `<meta charset="utf-8">` at the start of the page head. After the last edit, render the exact file that you will register or publish. Register it with `agops page add <file> --plan <id> [--task <id>]` (MCP `hub_add_page`) and cite the printed path in the task checkpoint. Claude registers the file before publishing an Artifact. Open the published view and check it before reporting completion.
+After you draft or revise a plan with three or more tasks, make an HTML page for it before approval. Also make one for architecture, reviews and multi-step debugging reports, not for one-line fixes or status. Write one self-contained file with inline SVG or Mermaid and no build step. Put `<meta charset="utf-8">` at the start of the page head. After the last edit, render the exact file that you will register or publish. Register it with `agops page add <file> --plan <id> [--task <id>]` (MCP `hub_add_page`) and cite the printed path in the task checkpoint. Claude registers the file before publishing an Artifact. Open the published view and check it before reporting completion.
 {MANAGED_END}
 """  # noqa: E501 - exact reviewed text; each paragraph is one line
 

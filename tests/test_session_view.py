@@ -1111,7 +1111,7 @@ def test_persistent_picker_switches_focus_and_reuses_link_and_search_actions(
     record["urls"] = [{"url": url}]
     write_link(record)
     tmux, opener = FakeTmux(), Recorder()
-    fzf = FakeFzf((0, "1\tfixing things\n"))
+    fzf = FakeFzf()
     picker = Picker(hub, runner=tmux, open_runner=opener, fzf_runner=fzf)
 
     def dialog(action, *args):
@@ -1120,7 +1120,9 @@ def test_persistent_picker_switches_focus_and_reuses_link_and_search_actions(
     try:
         picker.load("never", previews=False)
         screen = PickerScreen(picker, "%3")
-        assert STYLES["codex"] in screen.left.visible[1].text
+        index = next(i for i, row in enumerate(screen.left.rows) if row.key == "%3")
+        assert STYLES["codex"] in screen.left.rows[index].text
+        fzf.answers.append((0, f"{index}\tfixing things\n"))
         assert any(STYLES["url"] in text for item in screen.items.values() for text in item.full)
         screen.left.top = 1
         screen.right.top = 2

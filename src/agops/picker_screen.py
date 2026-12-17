@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import curses
+import time
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import TypeVar
 
+from . import picker_data
 from .pull_requests import Lookup, Result
 from .session_view import (
     ANSI,
@@ -30,10 +34,19 @@ ColorMap = dict[str, int]
 Run = tuple[str, int, int]  # text, terminal attribute, display width
 
 
+def tint(style: str, text: str) -> str:
+    return f"\x1b[{STYLES[style]}m{text}\x1b[0m"
+
+
+def identity(entry: dict | None) -> tuple:
+    return tuple((entry or {}).get(key) for key in ("pane", "session", "cwd"))
+
+
 @dataclass(frozen=True)
 class ScreenRow:
     key: str | None
     text: str
+    age: str = ""
 
 
 @dataclass
@@ -114,6 +127,12 @@ class PickerScreen:
         self.lookup = lookup
         self.pr_result: Result | None = None
         self.folded_plans: set[str] = set()
+        self.group = "status"
+        self.attention = False
+        self.saved_view = None
+        self.help = False
+        self.pins = picker_data.load_pins()
+        self.counts: Counter[str] = Counter()
         self.reload_rows(selected)
 
     @property
@@ -124,7 +143,20 @@ class PickerScreen:
         rows = pane.rows
         if pane.query:
             candidates = [
-                f"{index}\t{row.text.replace(chr(9), ' ')}"
+                f"{index}\t{row.text.replace(chr(9), ' ')} "
+                + " ".join(
+                    str(self.entries.get(row.key, {}).get(k) or "")
+                    for k in (
+                        "target",
+                        "label",
+                        "agent_status",
+                        "bucket",
+                        "plan_title",
+                        "plan",
+                        "project",
+                        "task",
+                    )
+                )
                 for index, row in enumerate(rows)
                 if row.key
             ]
@@ -139,15 +171,94 @@ class PickerScreen:
             rows = [rows[int(i)] for i in indices if i.isdecimal() and int(i) < len(rows)]
         pane.show(rows, selected)
 
-    def reload_rows(self, selected: str | None, *, refresh_prs: bool = False) -> None:
-        self.entries = {row["pane"]: row for row in self.picker.rows if row}
+    def reload_rows(
+        self, selected: str | None, *, refresh_prs: bool = False, idle: bool = False
+    ) -> None:
+        previous_identity = identity(self.entries.get(self.left.key))
+        data = picker_data.rows(self.picker)
+        self.entries = {row["pane"]: row for row in data}
+        self.counts = Counter(row.get("bucket", "Other") for row in data)
+        entries = [row for row in data if not self.attention or row.get("bucket") == "Needs you"]
+
+        def group_name(row: dict) -> str:
+            if picker_data.pin_key(row) in self.pins:
+                return "Pinned"
+            if self.group == "status":
+                return row.get("bucket", "Other")
+            if self.group == "project":
+                return row.get("project") or "Other"
+            return "All" if self.pins else ""
+
+        order = {
+            name: index
+            for index, name in enumerate(("Pinned", "Needs you", "Working", "Ready", "Other"))
+        }
+        if self.group != "default":
+            entries.sort(key=lambda row: (order.get(group_name(row), 4), group_name(row)))
+        else:
+            entries.sort(key=lambda row: group_name(row) != "Pinned")
         self.left.rows = []
-        for line in self.picker.lines(color=True):
-            key, text = line.split("\t", 1)
-            self.left.rows.append(ScreenRow(key if key in self.entries else None, text))
+        last_group = None
+        for row in entries:
+            group = group_name(row)
+            if (
+                group != last_group
+                and group
+                and not (
+                    group == "Other"
+                    and len(self.counts) == 1
+                    and self.group == "status"
+                    and not any(picker_data.pin_key(item) in self.pins for item in entries)
+                )
+            ):
+                self.left.rows.append(
+                    ScreenRow(
+                        None,
+                        tint(
+                            {"Needs you": "yellow", "Working": "task", "Ready": "blue"}.get(
+                                group, "heading"
+                            ),
+                            f"{group} {sum(group_name(item) == group for item in entries)}",
+                        ),
+                    )
+                )
+            last_group = group
+            bucket = row.get("bucket", "Other")
+            glyph = {"Needs you": "!", "Working": "●", "Ready": "○"}.get(bucket, "·")
+            agent = row.get("agent") or row.get("kind") or "pane"
+            title = row.get("summary") or row.get("target") or row["pane"]
+            age = ""
+            if row.get("updated"):
+                try:
+                    then = datetime.fromisoformat(row["updated"].replace("Z", "+00:00"))
+                    if then.tzinfo is None:
+                        then = then.replace(tzinfo=UTC)
+                    minutes = max(0, int((datetime.now(UTC) - then).total_seconds() // 60))
+                    age = (
+                        "now"
+                        if not minutes
+                        else f"{minutes}m"
+                        if minutes < 60
+                        else f"{minutes // 60}h"
+                    )
+                except (ValueError, TypeError):
+                    pass
+            color = {"Needs you": "yellow", "Working": "task", "Ready": "blue"}.get(bucket, "muted")
+            if row["pane"].startswith("blocker-"):
+                color = "red"
+            agent_style = agent if agent in ("codex", "claude") else "plan"
+            text = f"{tint(color, glyph)} {tint(agent_style, f'{agent:<7}')} {title}"
+            self.left.rows.append(ScreenRow(row["pane"], text, age))
         self.left.marks.intersection_update(self.entries)
         self.filter_rows(self.left, selected)
-        self.load_details(keep=self.left.key == selected, refresh_prs=refresh_prs)
+        changed = previous_identity != identity(self.entries.get(self.left.key))
+        if idle and changed and self.lookup is not None:
+            self.lookup.select((), ())
+        self.load_details(
+            keep=self.left.key == selected and not changed,
+            refresh_prs=refresh_prs,
+            new_selection=not idle,
+        )
 
     def load_details(
         self, *, keep: bool = False, new_selection: bool = True, refresh_prs: bool = False
@@ -203,12 +314,11 @@ class PickerScreen:
         else:
             self.folded_plans.add(plan)
             if selection and selection.section == "tasks":
-                nearby = [
-                    *pane.visible[pane.cursor + 1 :], *reversed(pane.visible[: pane.cursor])
-                ]
+                nearby = [*pane.visible[pane.cursor + 1 :], *reversed(pane.visible[: pane.cursor])]
                 fallback = next(
                     (
-                        row.key for row in nearby
+                        row.key
+                        for row in nearby
                         if row.key and self.items[row.key].section != "tasks"
                     ),
                     None,
@@ -298,6 +408,58 @@ class PickerScreen:
 
     def action(self, key: str | int, dialog: Callable[..., T]) -> bool:
         """Return True when the popup should close."""
+        if (
+            not self.searching
+            and key == "\x1b"
+            and self.attention
+            and not self.right_focused
+            and not self.active.query
+        ):
+            key = "a"
+            self.right_focused = False
+        if not self.searching and key == "?":
+            self.help = not self.help
+            return False
+        if self.help:
+            self.help = False
+            return False
+        if not self.searching and not self.right_focused and key == "a":
+            if not self.attention:
+                self.saved_view = (
+                    copy.deepcopy(self.left),
+                    copy.deepcopy(self.right),
+                    self.selected_top,
+                    self.pr_result,
+                )
+                self.attention = True
+                self.left.query = ""
+                self.reload_rows(self.left.key)
+            else:
+                self.attention = False
+                if self.saved_view is not None:
+                    self.left, self.right, self.selected_top, self.pr_result = self.saved_view
+                self.reload_rows(self.left.key)
+            return False
+        if not self.searching and not self.right_focused and key == "\x07":
+            modes = ("status", "project", "default")
+            self.group = modes[(modes.index(self.group) + 1) % len(modes)]
+            self.reload_rows(self.left.key)
+            return False
+        if not self.searching and not self.right_focused and key == "P":
+            entry = self.entries.get(self.left.key)
+            pin = picker_data.pin_key(entry) if entry else None
+            if pin:
+                old = set(self.pins)
+                self.pins.symmetric_difference_update([pin])
+                try:
+                    picker_data.save_pins(self.pins)
+                except OSError:
+                    self.pins = old
+                    self.picker.notify("Could not save pins")
+                self.reload_rows(self.left.key)
+            else:
+                self.picker.notify("Cannot pin a pane without a stable ID")
+            return False
         if self.navigation(key):
             return False
         if key in ("q", "\x03"):
@@ -311,12 +473,13 @@ class PickerScreen:
                     self.picker.copy(items)
                     return False
                 targets = {(item.kind, item.target): item for item in items if item.kind != "pane"}
-                entry = self.entries[self.left.key]
+                entry = self.entries.get(self.left.key)
+                if entry is None:
+                    return False
                 for item in targets.values():
                     self.picker.open_item(entry, item)
                 if any(item.kind == "pane" for item in items):
-                    self.picker.jump(entry)
-                    return True
+                    return self.picker.jump(entry)
             return False
         if key == "\x1b":
             return True
@@ -336,8 +499,7 @@ class PickerScreen:
             if entry.get("kind") == "plan":
                 self.picker.open_note(entry)
             else:
-                self.picker.jump(entry)
-                return True
+                return self.picker.jump(entry)
         elif key == "J":
             if entry.get("urls") or not entry.get("jira"):
                 self.picker.open_link(entry)
@@ -373,19 +535,31 @@ class PickerScreen:
         body_bottom = height - 2
         selected_height = min(5, max(1, (height - 7) // 3))
         selected_y = body_bottom - selected_height - 1
-        self.height = max(1, selected_y - 3)
-        window.vline(0, split, curses.ACS_VLINE, body_bottom)
-        write_line(window, 0, 0, split, "Sessions", accent if not self.right_focused else 0)
-        write_line(window, 0, right_x, right_width, "Details", accent if self.right_focused else 0)
-        for y, line in enumerate(self.heading[:2], 1):
+        self.height = max(1, selected_y - 4)
+        window.vline(1, split, curses.ACS_VLINE, body_bottom - 1)
+        labels = [f"{'[All]' if not self.attention else 'All'} {sum(self.counts.values())}"]
+        for name, color in (
+            ("Needs you", "yellow"),
+            ("Working", "task"),
+            ("Ready", "blue"),
+            ("Other", "muted"),
+        ):
+            if name == "Other" and not self.counts[name]:
+                continue
+            label = f"[{name}]" if name == "Needs you" and self.attention else name
+            labels.append(tint(color, f"{label} {self.counts[name]}"))
+        write_line(window, 0, 0, width - 1, "  ".join(labels), colors=colors)
+        write_line(window, 1, 0, split, "Sessions", accent if not self.right_focused else 0)
+        write_line(window, 1, right_x, right_width, "Details", accent if self.right_focused else 0)
+        for y, line in enumerate(self.heading[:2], 2):
             write_line(window, y, right_x, right_width, line, colors=colors)
         draw_rows(
             window,
             self.left,
-            1,
+            2,
             0,
             split - 1,
-            body_bottom - 1,
+            body_bottom - 2,
             colors,
             selected,
             follow=True,
@@ -394,7 +568,7 @@ class PickerScreen:
         draw_rows(
             window,
             self.right,
-            3,
+            4,
             right_x,
             right_width,
             self.height,
@@ -403,6 +577,8 @@ class PickerScreen:
             follow=False,
             focused=self.right_focused,
         )
+        if not self.left.visible:
+            write_line(window, 2, 0, split - 1, "No matching sessions", accent)
         item = self.items.get(self.right.key)
         if item:
             write_line(window, selected_y, right_x, right_width, "Selected", accent)
@@ -416,7 +592,18 @@ class PickerScreen:
                 full[self.selected_top : self.selected_top + selected_height], selected_y + 1
             ):
                 write_runs(window, y, right_x, line)
-        message = status
+        message = (
+            (
+                "h back  j/k move  t tasks  [/] section  p PRs  y copy  enter open  / search"
+                if self.right_focused
+                else (
+                    "a filter  ^G group  P pin  Tab mark  r refresh  d docs "
+                    "D cancel  L link  / search"
+                )
+            )
+            if self.help
+            else status
+        )
         if self.searching or (self.active.query and not status):
             label = "Details" if self.right_focused else "Sessions"
             message = f"{label} /{self.active.query}"
@@ -426,7 +613,7 @@ class PickerScreen:
             "h back  j/k move  t tasks  ^D/^U page  [/] section  p PRs  "
             "enter open  y copy  / search  q quit"
             if self.right_focused
-            else "l details  j/k move  J open link  L add link  / search  q quit"
+            else "a filter  ^G group  P pin  j/k move  l details  / search  ? help"
         )
         write_line(window, height - 1, 0, width - 1, hints, accent)
 
@@ -505,9 +692,22 @@ def draw_rows(
         pointer = "›" if selected and focused else "•" if selected else " "
         palette = active_colors if selected and focused else colors
         style = curses.A_BOLD if selected else 0
-        write_line(
-            window, y + index - pane.top, x, width, f"{pointer}{mark} {row.text}", style, palette
-        )
+        text = f"{pointer}{mark} {row.text}"
+        if row.age and width > len(row.age) + 4:
+            available = width - len(row.age) - 1
+            runs = styled_lines(text, available, palette, style=style)[0]
+            write_runs(window, y + index - pane.top, x, runs)
+            write_line(
+                window,
+                y + index - pane.top,
+                x + width - len(row.age),
+                len(row.age),
+                row.age,
+                style,
+                palette,
+            )
+        else:
+            write_line(window, y + index - pane.top, x, width, text, style, palette)
 
 
 def xterm_color(red: int, green: int, blue: int) -> int:
@@ -596,7 +796,16 @@ def run_screen(picker: Picker) -> int:
 
         status = ""
         redraw = True
+        deadline = time.monotonic() + 2
+        minute = int(time.time()) // 60
         while True:
+            if time.monotonic() >= deadline:
+                deadline = time.monotonic() + 2
+                changed = picker_data.poll_local(picker)
+                if changed or int(time.time()) // 60 != minute:
+                    minute = int(time.time()) // 60
+                    screen.reload_rows(screen.left.key, idle=True)
+                    redraw = True
             redraw = screen.poll_prs() or redraw
             if picker.status:
                 status, picker.status = picker.status, None
@@ -607,14 +816,17 @@ def run_screen(picker: Picker) -> int:
                 except curses.error:
                     # A resize can invalidate the dimensions between getmaxyx and drawing.
                     window.clearok(True)
-            window.timeout(100 if lookup.pending else -1)
+            window.timeout(
+                min(
+                    100 if lookup.pending else 2000,
+                    max(1, int((deadline - time.monotonic()) * 1000)),
+                )
+            )
             try:
                 key = window.get_wch()
             except curses.error:
-                if lookup.pending:
-                    redraw = False
-                    continue
-                return
+                redraw = False
+                continue
             redraw = True
             if key == curses.KEY_RESIZE:
                 continue

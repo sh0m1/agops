@@ -630,15 +630,20 @@ calls with an Artifact URL in `~/.local/state/agops/artifacts.jsonl`. `AGOPS_STA
 the index directory. It finds the plan from a known `agops-plan` meta tag first, then the session's
 link. The index is never pruned. `agops sessions pick --dry-run` reports `docs_ms` for the docs load.
 
-Press `a` in the picker to open Needs attention. It shows Codex prompts, plan approvals and
-blocked tasks. Codex needs the `activity` terminal title item to show prompts. The preview
-shows the latest checkpoint and its evidence. The picker restores the search and selection
-when you refresh or return from details or Needs attention.
+The header counts **Needs you**, **Working**, **Ready**, and **Other** rows. Needs you means
+an explicit Codex input prompt, a plan approval, or a blocked task. Working includes working,
+thinking, and starting sessions. Other includes waiting and unknown states. Add `activity` to the
+Codex terminal title to show input prompts. Approval and blocker rows appear inline alongside
+linked panes. Press `a` to filter Needs you and `esc` to return. The preview shows checkpoints
+and evidence. A row shows time since its last recorded update or checkpoint when available.
 
-The cursor starts on the pane under the popup (`tmux display-message -p '#{pane_id}'` with no
-target), or on `sessions pick --pane P`. Below the panes, the group "Plans without a live pane"
-lists each open plan that no pane shows, by last activity, newest first, with the date; `j`/`k` skip the group line, and the preview of a plan
-row shows its tasks. `D` cancels a plan, not deletes it: the cancel ends the live claims of the
+Press `P` to pin a session or plan locally. `ctrl-g` cycles status, project, and default grouping.
+Pinned rows stay at the top. Press `?` for help. The picker checks local panes, links, and plan
+events every two seconds. `r` refreshes Jira and pull requests. A failed jump shows a message and
+keeps the picker open. When curses is unavailable, the fzf fallback has a separate attention list and no live polling.
+
+The cursor starts on the pane under the popup, or on `sessions pick --pane P`. Press `enter` on a
+plan row to open its note. `D` cancels a plan, not deletes it: the cancel ends the live claims of the
 plan in the same event (as `plan cancel --release-claims`), and it is refused under
 `AGOPS_AGENT_SESSION`. With marks, one confirm list covers all plans (`cancel N plans`); rows
 without a plan are skipped and named, and one failed cancel does not stop the others. `enter` and

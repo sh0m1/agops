@@ -129,13 +129,13 @@ state is kept.
 ## tmux session overview
 
 Open the picker with `agops sessions pick` inside tmux. The left pane lists live Claude Code
-and Codex sessions, followed by open plans without a live pane. The right pane shows the
+and Codex sessions and open plans without a live pane. The right pane shows the
 selected plan's progress, tasks, and pull requests. A linked session marks its task as
 `[current]` and adds its branch PR and session links.
 
-![The two-pane session picker with a linked demo session, a standalone plan, and a draft pull request on the right.](docs/session-picker.png)
+![The session picker showing synthetic Jira issues, blocked tasks, and plan approvals.](docs/session-picker.png)
 
-*The picker with synthetic sessions, plans, and pull requests.*
+*The picker with synthetic Jira issues, blockers, and approvals.*
 
 `agops sessions` shows every Claude and Codex pane in tmux with its plan, task, Jira keys, pages,
 and Artifacts. The hook (see above) captures the data per agent session. It also marks each agent
@@ -178,15 +178,19 @@ The Codex row shows its run state and conversation title. Add the `activity` ite
 terminal_title = ["app-name", "run-state", "task-progress", "thread-name", "activity", "project-name", "session-id"]
 ```
 
-Press `a` inside the picker to see Codex prompts, plan approvals, and blocked tasks. Press
-`enter` to jump to a pane or open a plan note, and `esc` to go back. The preview shows the latest
-checkpoint and its evidence. Plans without a live pane also show the next ready task or the
-reason work is waiting.
+The header counts all rows by status. **Needs you** includes explicit Codex input prompts,
+plan approvals, and blocked tasks. **Working** includes working, thinking, and starting sessions.
+**Ready** includes ready sessions. **Other** includes unknown and waiting states. Press `a` to
+filter Needs you and `esc` to return. Approval and blocker rows appear inline, even when a plan
+has a linked pane. A row shows time since its last recorded update or checkpoint when available.
 
-The cursor starts on the pane under the popup (the active pane of the tmux client). If that pane
-is not an agent pane, it starts on the first row. Below the panes, the group "Plans without a live
-pane" lists each open plan that no pane shows, by last activity, newest first, with the date. `j` and `k` skip the group line.
-On a plan row, `enter` opens the plan note.
+Press `P` to pin a session or plan locally. Press `ctrl-g` to cycle status, project, and default
+grouping. Pinned rows stay at the top. Press `?` for help. The picker checks local panes, links,
+and plan events every two seconds. Press `r` to refresh Jira and pull requests. If a pane jump
+fails, the picker reports the failure and stays open. When curses is unavailable, the fzf fallback has a separate attention list and no live polling.
+
+The cursor starts on the pane under the popup, or on `--pane`. Press `enter` to jump to a pane
+or open a plan note. The details show checkpoints and evidence.
 
 | Key | Action |
 |---|---|
@@ -196,7 +200,10 @@ On a plan row, `enter` opens the plan note.
 | `J` | Open the most recently saved URL, or open Jira if there is no saved URL |
 | `n` | Open the plan note in Obsidian |
 | `L` | Link a plan, task, or Jira keys. To save a web link, paste its URL and press Enter. |
-| `a` | Open Needs attention |
+| `a` | Toggle the Needs you filter |
+| `P` | Pin or unpin a session or plan |
+| `ctrl-g` | Cycle grouping by status, project, or default |
+| `?` | Show help |
 | `tab` / `shift-tab` | Mark or unmark the row (panes and plans) and move down or up; the group line does not count |
 | `D` | Cancel the plan of the marked rows, or of the row under the cursor (asks first) |
 | `d` | Show docs from done work |

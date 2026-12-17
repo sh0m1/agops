@@ -747,7 +747,7 @@ def plan_entry(info: PlanInfo) -> dict[str, Any]:
         "session": None,
         "name": info.title or info.id,
         "cwd": None,
-        "project": None,
+        "project": next(iter(info.projects)) if len(info.projects) == 1 else None,
         "linked": False,
         "plan": info.id,
         "task": None,
@@ -956,7 +956,7 @@ def detail_rows(
     if checkpoint := entry.get("checkpoint"):
         moment = local_time(checkpoint["at"])
         when = moment.strftime("%Y-%m-%d %H:%M") if moment else checkpoint["at"]
-        rows.append((label("last work") + f"{when} · {checkpoint['task']}", None))
+        rows.append((label("last work") + f" {when} · {checkpoint['task']}", None))
         if checkpoint["summary"]:
             rows.append((" " * 9 + collapse(checkpoint["summary"]), None))
         for evidence in checkpoint["evidence"]:
@@ -1847,12 +1847,17 @@ class Picker:
         backfill_markers(records, self.runner)
         panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
         self.panes = {pane.pane: pane for pane in panes}
-        entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
+        from .picker_data import picker_entries
+
+        entries = picker_entries(self.view, panes, records)
         plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
         self.view.enrich([*entries, *plans], cache_docs=True, overview=True)
         self.entries, self.plan_rows = entries, plans
         self.rows = [*entries, *([None, *plans] if plans else [])]
         self.attention = self.attention_items()
+        from .picker_data import _signature
+
+        self._local_signature = _signature(self, panes)
         set_labels(self.entries, self.runner, prune=True)
         shown = [row for row in self.rows if row]
         keys = [item["key"] for entry in shown for item in entry.get("jira") or []]
@@ -2001,8 +2006,7 @@ class Picker:
             if entry.get("kind") == "plan":
                 self.open_note(entry)
             else:
-                self.jump(entry)
-                return True
+                return self.jump(entry)
         return False
 
     def run(self) -> int:
@@ -2071,8 +2075,9 @@ class Picker:
                 if key == "" and plan_row:
                     self.open_note(entry)  # no pane to jump to
                 elif key == "":
-                    self.jump(entry)
-                    return 0
+                    if self.jump(entry):
+                        return 0
+                    continue
                 if key == "docs":
                     if self.docs() == "quit":
                         return 0
@@ -2239,11 +2244,13 @@ class Picker:
                     if target:
                         self.open(target)
 
-    def jump(self, entry: dict[str, Any]) -> None:
+    def jump(self, entry: dict[str, Any]) -> bool:
         pane = entry["pane"]
-        tmux("switch-client", "-t", pane, runner=self.runner)
-        tmux("select-window", "-t", pane, runner=self.runner)
-        tmux("select-pane", "-t", pane, runner=self.runner)
+        for command in ("switch-client", "select-window", "select-pane"):
+            if tmux(command, "-t", pane, runner=self.runner) is None:
+                self.notify(f"Could not jump to {pane}")
+                return False
+        return True
 
     def stop(self, position: int) -> int:
         """The row number nearest to `position` that is a pane or a plan, from 1."""
@@ -2416,8 +2423,7 @@ class Picker:
             targets = {(row.kind, row.target): row for row in picked if row.kind != "pane"}
             for item in targets.values():  # plan, task and todo rows share one note
                 self.open_item(entry, item)
-            if any(row.kind == "pane" for row in picked):
-                self.jump(entry)
+            if any(row.kind == "pane" for row in picked) and self.jump(entry):
                 return "jump"
 
     def open_item(self, entry: dict[str, Any], item: DetailItem) -> None:

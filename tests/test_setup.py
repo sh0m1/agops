@@ -441,11 +441,14 @@ def test_setup_rerun_keeps_an_existing_profiles_notes_target(
     data = json.loads(config.read_text(encoding="utf-8"))
     vault = str(tmp_path / "vault")
     data["profiles"]["default"]["notes_target"] = vault
+    jira = {"site": "https://example.com", "projects": ["EXAMPLE"]}
+    data["profiles"]["default"]["jira"] = jira
     config.write_text(json.dumps(data), encoding="utf-8")
 
     _setup(None, runtime, fake_home, which_for("agops-mcp"), runner)
     again = json.loads(config.read_text(encoding="utf-8"))
     assert again["profiles"]["default"]["notes_target"] == vault
+    assert again["profiles"]["default"]["jira"] == jira
 
 
 def _preference(hub: Hub, key: str, body: str, scope: str = "global") -> None:

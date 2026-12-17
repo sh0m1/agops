@@ -340,6 +340,7 @@ class PlanInfo:
     created: str | None = None
     approval_revision: int | None = None
     approved_tasks: dict[str, str] | None = None
+    jira_text: tuple[str, ...] = ()
 
 
 def local_time(value: str | None) -> datetime | None:
@@ -370,10 +371,19 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
             continue
         scope = plan.get("scope") or {}
         projects = {str(project) for project in scope.get("projects") or []}
+        extra_text = [str(plan.get("goal") or "")]
+        for criterion in plan.get("acceptance_criteria") or []:
+            if isinstance(criterion, dict):
+                extra_text.append(str(criterion.get("text") or ""))
         tasks: dict[str, str] = {}
         for task in plan.get("tasks") or []:
             if isinstance(task, dict) and task.get("id"):
                 tasks[str(task["id"])] = str(task.get("title") or "")
+                extra_text.append(str(task.get("summary") or ""))
+                acceptance = task.get("acceptance") or []
+                if not isinstance(acceptance, list):
+                    acceptance = [acceptance]
+                extra_text.extend(str(item) for item in acceptance)
                 if task.get("project"):
                     projects.add(str(task["project"]))
         title = str(summary.get("title") or plan.get("title") or "")
@@ -399,6 +409,7 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
             created=plan_state.first_event_at if plan_state else None,
             approval_revision=approval_revision,
             approved_tasks=approved_tasks,
+            jira_text=tuple(extra_text),
         )
     return infos
 
@@ -662,7 +673,7 @@ class SessionView:
                 (item.text for item in linked_todos), "todo", self.github_alias,
             )
             plan_keys = jira_cache.extract_keys(
-                [info.title, *info.tasks.values()] if info else [], projects
+                [info.title, *info.tasks.values(), *info.jira_text] if info else [], projects
             )
             todo_keys = jira_cache.extract_keys([item.text for item in items], projects)
             plan_todos = [
@@ -1016,25 +1027,6 @@ def detail_rows(
             else "(none; link one with L or `agops sessions link <plan>`)"
         )
         rows.append((label("plan") + paint("muted", none), None))
-    tasks = entry.get("tasks") or []
-    if tasks:
-        rows += heading(f"Tasks ({len(tasks)} hidden)" if tasks_folded else "Tasks")
-    for task in () if tasks_folded else tasks:
-        status = task["status"]
-        owner = f" by {task['owner']}" if task.get("owner") else ""
-        current = task["id"] == entry.get("task")
-        marker = "  " + paint("yellow", "[current]") if current else ""
-        line = (
-            f"  {paint(status_style(status), f'{status:<9}')} "
-            f"{paint('task', task['id'])}{marker}  {task['title']}"
-        )
-        full = [label("task") + paint("task", task["id"]), label("title") + task["title"]]
-        full += [label("status") + state(status + owner, status_style(status))]
-        if current:
-            full += [label("session") + "Current task"]
-        full += ["", note_hint]
-        copy = f"{plan}/{task['id']}"
-        rows.append((line, DetailItem("note", str(plan), copy, tuple(full), section="tasks")))
     if entry.get("kind") != "plan":
         agent = paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])
         project = "  " + paint("muted", f"({entry['project']})") if entry.get("project") else ""
@@ -1075,6 +1067,25 @@ def detail_rows(
         full += [label("note") + note] if problem else []
         full += ["", hint("enter opens the issue; y copies the key")]
         rows.append((line, DetailItem("jira", key, key, tuple(full), section="jira")))
+    tasks = entry.get("tasks") or []
+    if tasks:
+        rows += heading(f"Tasks ({len(tasks)} hidden)" if tasks_folded else "Tasks")
+    for task in () if tasks_folded else tasks:
+        status = task["status"]
+        owner = f" by {task['owner']}" if task.get("owner") else ""
+        current = task["id"] == entry.get("task")
+        marker = "  " + paint("yellow", "[current]") if current else ""
+        line = (
+            f"  {paint(status_style(status), f'{status:<9}')} "
+            f"{paint('task', task['id'])}{marker}  {task['title']}"
+        )
+        full = [label("task") + paint("task", task["id"]), label("title") + task["title"]]
+        full += [label("status") + state(status + owner, status_style(status))]
+        if current:
+            full += [label("session") + "Current task"]
+        full += ["", note_hint]
+        copy = f"{plan}/{task['id']}"
+        rows.append((line, DetailItem("note", str(plan), copy, tuple(full), section="tasks")))
     pulls = pull_requests.visible_pulls(pr_mentions, pr_result or pull_requests.Result({}))
     if pulls or (pr_result and pr_result.unavailable):
         rows += heading("Pull requests")

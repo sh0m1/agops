@@ -812,8 +812,8 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     fzf = FakeFzf(
         (0, "details\n%3\tx\n"),  # l on the Codex pane
         (0, "open\n5\tx\n"),  # o on the page row
-        (0, "\n4\tx\n6\tx\n"),  # enter with the Jira and Artifact rows marked
-        (0, "open\n0\tx\n1\tx\n"),  # the plan and task rows share one note
+        (0, "\n2\tx\n6\tx\n"),  # enter with the Jira and Artifact rows marked
+        (0, "open\n0\tx\n3\tx\n"),  # the plan and task rows share one note
         (0, "back\n3\tx\n"),  # h
         (0, "open-link\n%3\tx\n"),  # J opens Jira on a pane without a saved URL
         (0, "PLATFORM-7\tx\n"),
@@ -843,16 +843,16 @@ def test_l_goes_into_the_details_and_rows_open_their_targets(
     assert rows[0] == "-\t\x1b[1;38;2;205;214;244mfixing things\x1b[0m"
     selectable = [row for row in rows if row[0].isdigit()]
     assert [row.split("\t", 1)[0] for row in selectable] == list("0123456")
-    assert "first  [current]  First task" in plain(selectable[1])
-    assert "second  Second task" in plain(selectable[2])
+    assert "first  [current]  First task" in plain(selectable[3])
+    assert "second  Second task" in plain(selectable[4])
     assert "PLATFORM-7    Open  Rotate cache" in plain(lines)
     selected = plain(fzf.previews[1]["5"])
     assert "▌ 0:2.1  codex" in selected and "  0:1.1  claude" in selected
     assert "Selected" in selected and "path     /w/p.html" in selected
-    assert "url      https://example.atlassian.net/browse/PLATFORM-7" in plain(fzf.previews[1]["4"])
+    assert "url      https://example.atlassian.net/browse/PLATFORM-7" in plain(fzf.previews[1]["2"])
     assert plain(fzf.previews[1]["sessions"]) in selected  # for a row that opens nothing
     assert _detail_position(lines, 5) in _binds(fzf.calls[2][0])  # stays on the opened row
-    assert _detail_position(lines, 4) in _binds(fzf.calls[3][0])
+    assert _detail_position(lines, 2) in _binds(fzf.calls[3][0])
     assert "load:pos(1)" in _binds(fzf.calls[4][0])
     assert "load:pos(2)" in _binds(fzf.calls[5][0])  # h is back on the codex pane
     assert pick_env == []  # the cached entry is fresh
@@ -872,8 +872,8 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     fzf = FakeFzf(
         (0, "details\n%3\tx\n"),
         (0, "copy\n5\tx\n"),
-        (0, "copy\n4\tx\n6\tx\n"),
-        (0, "copy\n3\tx\n"),  # the cwd row copies the folder
+        (0, "copy\n2\tx\n6\tx\n"),
+        (0, "copy\n1\tx\n"),  # the cwd row copies the folder
         (0, "open\ns:down:up\tx\n"),  # a row that opens nothing, in a filtered list
         (0, "quit\n6\tx\n"),
     )
@@ -887,7 +887,7 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     argv = fzf.calls[2][0]
     assert plain(argv[argv.index("--header") + 1]) == "Copied /w/p.html"
     for call in fzf.calls[4:6]:
-        assert _detail_position(fzf.calls[1][1], 3) in _binds(call[0])
+        assert _detail_position(fzf.calls[1][1], 1) in _binds(call[0])
     assert not any(call[1] == "switch-client" for call in tmux.calls)
 
     fzf = FakeFzf((0, "details\n%3\tx\n"), (130, ""), (130, ""))
@@ -895,7 +895,7 @@ def test_details_y_copies_q_closes_esc_goes_back_and_the_cwd_row_jumps(
     assert len(fzf.calls) == 3 and "load:pos(2)" in _binds(fzf.calls[2][0])
 
     tmux = FakeTmux()
-    fzf = FakeFzf((0, "details\n%3\tx\n"), (0, "\n3\tx\n"))
+    fzf = FakeFzf((0, "details\n%3\tx\n"), (0, "\n1\tx\n"))
     assert Picker(hub, runner=tmux, fzf_runner=fzf).run() == 0
     assert ["tmux", "switch-client", "-t", "%3"] in tmux.calls
 
@@ -1193,9 +1193,13 @@ def test_task_fold_follows_the_plan_when_a_session_links_to_it(
         screen.action("t", dialog)
         assert screen.items[screen.right.key].copy == "shared-plan"
         screen.action("]", dialog)
+        assert screen.items[screen.right.key].copy == "/w/b"
+        screen.action("]", dialog)
+        assert screen.items[screen.right.key].copy == "PLATFORM-7"
+        screen.action("]", dialog)
         assert screen.items[screen.right.key].copy == "shared-plan/first"
         screen.action("t", dialog)
-        assert screen.items[screen.right.key].section == "session"
+        assert screen.items[screen.right.key].section == "pages"
         assert all(item.section != "tasks" for item in screen.items.values())
     finally:
         picker.cleanup()
@@ -1224,7 +1228,7 @@ def test_right_pane_pages_and_jumps_between_visible_sections(
         screen.action("\x15", dialog)
         assert screen.right.key == first
         screen.action("\x04", dialog)
-        assert screen.items[screen.right.key].section == "tasks"
+        assert screen.items[screen.right.key].section == "session"
         screen.action("G", dialog)
         last = screen.right.key
         screen.action("\x04", dialog)
@@ -1306,6 +1310,42 @@ def test_plan_and_todo_jira_keys_follow_the_session_keys(
     assert read_link("codex", CODEX)["jira"] == [  # type: ignore[index]
         item for item in codex["jira"] if item["source"] == "prompt"
     ]
+
+
+def test_plan_jira_extracts_goal_criteria_and_task_text(
+    hub: Hub, pick_env: list[list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agops import session_view
+
+    original = session_view.load_plan
+
+    def load_with_text(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        plan["goal"] = "PLATFORM-11 TASK-99"
+        plan["acceptance_criteria"] = [{"text": "PLATFORM-12 PLATFORM-11"}, {}]
+        plan["tasks"][0]["summary"] = "PLATFORM-13"
+        plan["tasks"][0]["acceptance"] = ["PLATFORM-14", "PLATFORM-7"]
+        plan["tasks"][1]["acceptance"] = "PLATFORM-15"
+        return plan
+
+    monkeypatch.setattr(session_view, "load_plan", load_with_text)
+    write_link(_codex_record())
+    view = SessionView(hub, runner=FakeTmux())
+    _, codex = view.enrich(view.entries())
+    assert [item["key"] for item in codex["jira"]] == [
+        "PLATFORM-7", "PLATFORM-11", "PLATFORM-12", "PLATFORM-13",
+        "PLATFORM-14", "PLATFORM-15",
+    ]
+
+
+def test_jira_precedes_tasks_even_when_tasks_folded() -> None:
+    entry = _full_entry()
+    entry["tasks"] = [{"id": "first", "title": "First", "status": "ready"}]
+    for folded in (False, True):
+        rows = detail_rows(entry, tasks_folded=folded)
+        lines = [line for line, _ in rows]
+        assert lines.index("Jira") < next(i for i, line in enumerate(lines) if "Tasks" in line)
+        assert any(item and item.kind == "jira" for _, item in rows)
 
 
 def test_set_labels_prune_removes_labels_from_panes_that_left(no_live_tmux: FakeTmux) -> None:

@@ -208,9 +208,9 @@ def setup(
     policy = "created" if hub.ensure_policy() else "already-present"
 
     profiles.profiles[name] = {
+        **entry,
         "repo": str(runtime),
         "remote": remote,
-        **({"notes_target": entry["notes_target"]} if entry.get("notes_target") else {}),
     }
     if make_default or not profiles.default:
         profiles.default = name

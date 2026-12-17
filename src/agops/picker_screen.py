@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import curses
+import threading
 import time
 import unicodedata
 from collections import Counter
@@ -11,6 +12,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from queue import Empty, SimpleQueue
 from typing import TypeVar
 
 from . import picker_data
@@ -775,6 +777,63 @@ def terminal_colors() -> tuple[ColorMap, ColorMap]:
     return colors, selected
 
 
+class LocalPoller:
+    """Run one isolated local refresh at a time."""
+
+    def __init__(self) -> None:
+        self.results = SimpleQueue()
+        self.running = False
+
+    def start(self, picker: Picker) -> None:
+        if self.running:
+            return
+        self.running = True
+        original_view = picker.view
+        snapshot = copy.copy(picker)
+        snapshot.entries = [dict(entry) for entry in picker.entries]
+        snapshot.plan_rows = [dict(entry) for entry in picker.plan_rows]
+        snapshot.action_rows = [dict(entry) for entry in picker.action_rows]
+        by_id = {entry["pane"]: entry for entry in [*snapshot.entries, *snapshot.plan_rows]}
+        snapshot.rows = [by_id[row["pane"]] if row else None for row in picker.rows]
+        snapshot.panes = dict(picker.panes)
+
+        def work() -> None:
+            changed = False
+            try:
+                changed = picker_data.poll_local(snapshot)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.results.put((original_view, snapshot, changed))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def apply(self, picker: Picker) -> bool:
+        try:
+            original_view, snapshot, changed = self.results.get_nowait()
+        except Empty:
+            return False
+        self.running = False
+        if picker.view is not original_view or not changed:
+            return False
+        # A local edit after the worker read must not be overwritten by its result.
+        current = picker_data._signature(picker, list(picker.panes.values()))
+        if current[1:] != snapshot._local_signature[1:]:
+            return False
+        for key in (
+            "view",
+            "panes",
+            "entries",
+            "plan_rows",
+            "action_rows",
+            "rows",
+            "attention",
+            "_local_signature",
+        ):
+            setattr(picker, key, getattr(snapshot, key))
+        return True
+
+
 def run_screen(picker: Picker) -> int:
     lookup = Lookup()
 
@@ -798,14 +857,18 @@ def run_screen(picker: Picker) -> int:
         redraw = True
         deadline = time.monotonic() + 2
         minute = int(time.time()) // 60
+        poller = LocalPoller()
         while True:
             if time.monotonic() >= deadline:
                 deadline = time.monotonic() + 2
-                changed = picker_data.poll_local(picker)
-                if changed or int(time.time()) // 60 != minute:
+                poller.start(picker)
+                if int(time.time()) // 60 != minute:
                     minute = int(time.time()) // 60
                     screen.reload_rows(screen.left.key, idle=True)
                     redraw = True
+            if poller.apply(picker):
+                screen.reload_rows(screen.left.key, idle=True)
+                redraw = True
             redraw = screen.poll_prs() or redraw
             if picker.status:
                 status, picker.status = picker.status, None
@@ -818,7 +881,7 @@ def run_screen(picker: Picker) -> int:
                     window.clearok(True)
             window.timeout(
                 min(
-                    100 if lookup.pending else 2000,
+                    100 if lookup.pending or poller.running else 2000,
                     max(1, int((deadline - time.monotonic()) * 1000)),
                 )
             )

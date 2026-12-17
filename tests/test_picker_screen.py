@@ -137,10 +137,120 @@ def test_idle_reused_pane_cancels_old_pull_lookup(monkeypatch):
     monkeypatch.setattr(
         picker_screen.picker_data,
         "rows",
-        lambda picker: [
-            {"pane": "%1", "session": "new", "bucket": "Working", "summary": "Work"}
-        ],
+        lambda picker: [{"pane": "%1", "session": "new", "bucket": "Working", "summary": "Work"}],
     )
     view.reload_rows("%1", idle=True)
     assert calls == [((), ())]
     assert view.pr_result is None
+
+
+def test_local_poller_is_nonblocking_and_discards_stale(monkeypatch, tmp_path):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from agops import picker_data
+    from agops.picker_screen import LocalPoller
+
+    entered, release = threading.Event(), threading.Event()
+    entry = {"pane": "%1", "name": "old"}
+    picker = SimpleNamespace(
+        view=object(),
+        entries=[entry],
+        plan_rows=[],
+        action_rows=[],
+        rows=[entry],
+        panes={},
+        hub=SimpleNamespace(root=tmp_path),
+    )
+    picker._local_signature = ((), (), ())
+
+    def slow(snapshot):
+        entered.set()
+        release.wait(5)
+        snapshot.entries[0]["name"] = "new"
+        return True
+
+    monkeypatch.setattr(picker_data, "poll_local", slow)
+    poller = LocalPoller()
+    poller.start(picker)
+    assert entered.wait(1)
+    assert not poller.apply(picker)
+    assert entry["name"] == "old"
+    picker.view = object()
+    release.set()
+    for _ in range(100):
+        if not poller.results.empty():
+            break
+        time.sleep(0.01)
+    assert not poller.apply(picker)
+    assert entry["name"] == "old"
+    assert not poller.running
+
+
+def test_local_poller_recovers_after_error(monkeypatch, tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from agops import picker_data
+    from agops.picker_screen import LocalPoller
+
+    picker = SimpleNamespace(
+        view=object(),
+        entries=[],
+        plan_rows=[],
+        action_rows=[],
+        rows=[],
+        panes={},
+        hub=SimpleNamespace(root=tmp_path),
+    )
+
+    def fail(_):
+        raise OSError("temporary")
+
+    monkeypatch.setattr(picker_data, "poll_local", fail)
+    poller = LocalPoller()
+    poller.start(picker)
+    for _ in range(100):
+        if not poller.results.empty():
+            break
+        time.sleep(0.01)
+    assert not poller.apply(picker)
+    assert not poller.running
+    poller.start(picker)
+    assert poller.running
+
+
+def test_local_poller_discards_result_after_hub_edit(monkeypatch, tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from agops import picker_data
+    from agops.picker_screen import LocalPoller
+
+    entry = {"pane": "%1", "name": "old"}
+    picker = SimpleNamespace(
+        view=object(),
+        entries=[entry],
+        plan_rows=[],
+        action_rows=[],
+        rows=[entry],
+        panes={},
+        hub=SimpleNamespace(root=tmp_path),
+    )
+    picker._local_signature = ((), 1, 1)
+
+    def changed(snapshot):
+        snapshot.entries[0]["name"] = "new"
+        return True
+
+    monkeypatch.setattr(picker_data, "poll_local", changed)
+    monkeypatch.setattr(picker_data, "_signature", lambda *args: ((), 1, 2))
+    poller = LocalPoller()
+    poller.start(picker)
+    for _ in range(100):
+        if not poller.results.empty():
+            break
+        time.sleep(0.01)
+    assert not poller.apply(picker)
+    assert entry["name"] == "old"

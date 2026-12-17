@@ -13,7 +13,9 @@ def test_actions_preserve_pane_and_have_distinct_keys():
         enrich=lambda *a, **k: None,
     )
     pane = {"pane": "%1", "plan": "p", "name": "Session", "agent_status": "Waiting"}
-    picker = SimpleNamespace(view=view, entries=[pane], plan_rows=[])
+    actions = data.action_entries(view)
+    data.finish_actions(actions)
+    picker = SimpleNamespace(view=view, entries=[pane], plan_rows=[], action_rows=actions)
     found = data.rows(picker)
     assert len(found) == 3
     assert len({row["pane"] for row in found}) == 3
@@ -50,7 +52,7 @@ def test_changed_session_rebuilds_even_when_pane_id_is_same(tmp_path, monkeypatc
 
     class View:
         def __init__(self, *args):
-            pass
+            self.plans = {}
 
         def entry(self, pane, record):
             return {"pane": pane.pane, "plan": None, "session": pane.session}
@@ -102,7 +104,7 @@ def test_idle_and_first_hub_event(tmp_path, monkeypatch):
 
     class View:
         def __init__(self, *args):
-            pass
+            self.plans = {}
 
         def entry(self, pane, record):
             return {"pane": pane.pane, "plan": None}
@@ -116,3 +118,49 @@ def test_idle_and_first_hub_event(tmp_path, monkeypatch):
     monkeypatch.setattr(sv, "SessionView", View)
     picker.attention_items = lambda: []
     assert data.poll_local(picker)
+
+
+def test_changed_poll_enriches_actions_in_one_batch(tmp_path, monkeypatch):
+    from agops import session_view as sv
+
+    info = PlanInfo("p", "Example", "active", frozenset(), {}, frozenset(), approval_revision=2)
+    calls = []
+
+    class View:
+        plans = {"p": info}
+
+        def __init__(self, *args):
+            pass
+
+        def blockers(self, info):
+            return [("task", "Task", "reason")]
+
+        def entry(self, pane, record):
+            return {"pane": pane.pane, "plan": "p"}
+
+        def plan_entries(self, shown):
+            return []
+
+        def enrich(self, entries, **kwargs):
+            calls.append(entries)
+
+    pane = sv.Pane("%1", "s:1.0", "w", "codex", "/one", "title", codex_session="new")
+    picker = SimpleNamespace(
+        runner=None,
+        hub=SimpleNamespace(root=tmp_path),
+        panes={},
+        entries=[],
+        plan_rows=[],
+        attention_items=lambda: [],
+    )
+    monkeypatch.setattr(sv, "tmux", lambda *args, **kwargs: "output")
+    monkeypatch.setattr(sv, "parse_panes", lambda _: [pane])
+    monkeypatch.setattr(sv, "SessionView", View)
+    monkeypatch.setattr(data, "list_links", lambda: [])
+    monkeypatch.setattr(sv, "match_record", lambda *args: None)
+    assert data.poll_local(picker)
+    assert len(calls) == 1
+    assert len(calls[0]) == 3
+    assert calls[0][-1]["task"] == "task"
+    data.rows(picker)
+    assert len(calls) == 1

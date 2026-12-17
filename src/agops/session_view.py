@@ -1820,6 +1820,7 @@ class Picker:
         self.panes: dict[str, Pane] = {}
         self.entries: list[dict[str, Any]] = []  # the agent panes
         self.plan_rows: list[dict[str, Any]] = []  # the open plans that no pane shows
+        self.action_rows: list[dict[str, Any]] = []
         # The list in fzf order: the panes, then None for the group line, then the plans.
         self.rows: list[dict[str, Any] | None] = []
         self.jira: dict[str, dict[str, Any]] = {}
@@ -1847,11 +1848,14 @@ class Picker:
         backfill_markers(records, self.runner)
         panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
         self.panes = {pane.pane: pane for pane in panes}
-        from .picker_data import picker_entries
+        from .picker_data import action_entries, finish_actions, picker_entries
 
         entries = picker_entries(self.view, panes, records)
         plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
-        self.view.enrich([*entries, *plans], cache_docs=True, overview=True)
+        actions = action_entries(self.view)
+        self.view.enrich([*entries, *plans, *actions], cache_docs=True, overview=True)
+        finish_actions(actions)
+        self.action_rows = actions
         self.entries, self.plan_rows = entries, plans
         self.rows = [*entries, *([None, *plans] if plans else [])]
         self.attention = self.attention_items()

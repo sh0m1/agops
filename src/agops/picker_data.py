@@ -24,48 +24,49 @@ def picker_entries(
     return entries
 
 
+def action_entries(view: Any) -> list[dict[str, Any]]:
+    pending = []
+    for info in view.plans.values():
+        if info.status not in sv.OPEN_STATUSES:
+            continue
+        blockers = list(view.blockers(info))
+        if info.approval_revision is None and not blockers:
+            continue
+        project = next(iter(info.projects)) if len(info.projects) == 1 else None
+        if info.approval_revision is not None:
+            entry = sv.plan_entry(info)
+            entry.update(
+                pane=f"approval-{info.id}",
+                project=project,
+                action_text=f"Approve revision {info.approval_revision}",
+                action_summary=f"Approve · {info.title}",
+            )
+            pending.append(entry)
+        for task, title, reason in blockers:
+            entry = sv.plan_entry(info)
+            entry.update(
+                pane=f"blocker-{len(info.id)}-{info.id}-{task}",
+                project=project,
+                task=task,
+                task_title=title,
+                action_text=f"{reason} · {title}",
+                action_summary=f"Blocked · {title}",
+            )
+            pending.append(entry)
+    return pending
+
+
+def finish_actions(actions: list[dict[str, Any]]) -> None:
+    for entry in actions:
+        entry["next_action"] = entry.pop("action_text")
+
+
 def rows(picker: Any) -> list[dict[str, Any]]:
     result = []
-    actions = getattr(picker.view, "_picker_actions", None)
-    if actions is None:
-        actions = {}
-        pending = []
-        for info in picker.view.plans.values():
-            if info.status not in sv.OPEN_STATUSES:
-                continue
-            blockers = list(picker.view.blockers(info))
-            if info.approval_revision is None and not blockers:
-                continue
-            project = next(iter(info.projects)) if len(info.projects) == 1 else None
-            if info.approval_revision is not None:
-                entry = sv.plan_entry(info)
-                entry.update(
-                    pane=f"approval-{info.id}",
-                    project=project,
-                    action_text=f"Approve revision {info.approval_revision}",
-                    action_summary=f"Approve · {info.title}",
-                )
-                pending.append(entry)
-                actions.setdefault(info.id, []).append(entry)
-            for task, title, reason in blockers:
-                entry = sv.plan_entry(info)
-                entry.update(
-                    pane=f"blocker-{len(info.id)}-{info.id}-{task}",
-                    project=project,
-                    task=task,
-                    task_title=title,
-                    action_text=f"{reason} · {title}",
-                    action_summary=f"Blocked · {title}",
-                )
-                pending.append(entry)
-                actions.setdefault(info.id, []).append(entry)
-        if pending:
-            picker.view.enrich(pending, cache_docs=True, overview=True)
-            for entry in pending:
-                entry["next_action"] = entry.pop("action_text")
-        picker.view._picker_actions = actions
+    action_rows = picker.action_rows
+    actions = {entry["plan"] for entry in action_rows}
     source = [*picker.entries, *(e for e in picker.plan_rows if e["plan"] not in actions)]
-    source.extend(e for group in actions.values() for e in group)
+    source.extend(action_rows)
     for original in source:
         entry = dict(original)
         status = entry.get("agent_status")
@@ -140,6 +141,11 @@ def _signature(picker: Any, panes: list[sv.Pane]) -> tuple[Any, ...]:
         except OSError:
             return ()
 
+    try:
+        links_mtime = links_dir().stat().st_mtime_ns
+    except OSError:
+        links_mtime = None
+
     pane_state = tuple(
         (
             p.pane,
@@ -157,7 +163,7 @@ def _signature(picker: Any, panes: list[sv.Pane]) -> tuple[Any, ...]:
     )
     return (
         pane_state,
-        links_dir().stat().st_mtime_ns if links_dir().exists() else None,
+        links_mtime,
         directories(picker.hub.root / "memory" / "events"),
     )
 
@@ -198,7 +204,10 @@ def poll_local(picker: Any) -> bool:
     panes = [p for p in panes if sv.PANE_ID.match(p.pane)]
     entries = picker_entries(view, panes, records)
     plans = view.plan_entries(e["plan"] for e in entries if e["plan"])
-    view.enrich([*entries, *plans], cache_docs=True, overview=True)
+    actions = action_entries(view)
+    view.enrich([*entries, *plans, *actions], cache_docs=True, overview=True)
+    finish_actions(actions)
+    picker.action_rows = actions
     picker.view, picker.panes = view, {p.pane: p for p in panes}
     picker.entries, picker.plan_rows = entries, plans
     picker.rows = [*entries, *([None, *plans] if plans else [])]

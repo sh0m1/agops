@@ -126,6 +126,7 @@ class FakeTmux:
                     "\t".join(
                         (fields := line.split(chr(9)))[:9]
                         + [self.markers.get(fields[0], fields[9])]
+                        + fields[10:]
                     )
                     + "\n"
                     for line in self.panes.splitlines()
@@ -1090,6 +1091,9 @@ def test_picker_shares_plan_overview_for_standalone_and_linked_rows(
     for preview in (rows, plan_rows):
         assert any("1/2 tasks done" in text for text, _ in preview)
         assert any("example/repo#43" in text for text, _ in preview)
+    for preview in (rows, plan_rows):
+        lines = [text for text, _ in preview]
+        assert lines.index("Pull requests") < lines.index("Tasks")
     assert [item.copy for _, item in rows if item and item.copy == "shared-plan/first"] == [
         "shared-plan/first"
     ]
@@ -1152,6 +1156,50 @@ def test_persistent_picker_switches_focus_and_reuses_link_and_search_actions(
         assert screen.left.query == "f"
         assert screen.left.key == "%3"
         assert not screen.searching
+    finally:
+        picker.cleanup()
+
+
+def test_open_picker_applies_agent_steps_checkpoints_and_prs(
+    hub: Hub, pick_env: list[list[str]], project_paths: tuple[Path, Path, Path]
+) -> None:
+    write_link(_codex_record())
+    hub.approve_plan("shared-plan")
+    hub.claim_task("shared-plan", "first", "codex", CODEX, project_paths[0])
+    tmux = FakeTmux()
+    picker = Picker(hub, runner=tmux)
+    try:
+        picker.load("never", previews=False)
+        screen = PickerScreen(picker, "%3")
+        screen.right_focused = True
+        screen.right.edge(last=True)
+        selected = screen.right.key
+        screen.right.marks.add(selected)
+        screen.folded_plans.add("shared-plan")
+        claude, codex, shell = PANES.splitlines()
+        tmux.panes = "\n".join(
+            (claude + "\t1/2 · Run checks\t", codex + "\t\tTest refresh", shell)
+        )
+        url = "https://github.com/example/repo/pull/42"
+        hub.checkpoint_task(
+            "shared-plan", "first", "codex", CODEX, "Running integration test", [url]
+        )
+
+        screen._read_snapshot(screen.snapshot_generation)
+        assert screen.poll_snapshot()
+
+        rows = [plain(row.text) for row in screen.right.rows]
+        assert any("Test refresh" in line for line in rows)
+        assert any("Running integration test" in line for line in rows)
+        assert any("example/repo#42" in line for line in rows)
+        assert any("Tasks (2 hidden)" in line for line in rows)
+        assert screen.left.key == "%3"
+        assert screen.right.key == selected
+        assert screen.right.marks == {selected}
+        assert screen.right_focused
+        assert screen.entries["%0"]["agent_progress"] == "1/2 · Run checks"
+        pane = picker.panes["%3"]
+        assert replace(pane, codex_session="old-session...").progress == ""
     finally:
         picker.cleanup()
 
@@ -1224,7 +1272,7 @@ def test_right_pane_pages_and_jumps_between_visible_sections(
         screen.action("\x15", dialog)
         assert screen.right.key == first
         screen.action("\x04", dialog)
-        assert screen.items[screen.right.key].section == "tasks"
+        assert screen.items[screen.right.key].section == "pulls"
         screen.action("G", dialog)
         last = screen.right.key
         screen.action("\x04", dialog)

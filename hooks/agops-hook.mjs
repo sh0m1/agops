@@ -276,6 +276,21 @@ const CLIP_LINE = /^[ \t]*`?clip[ \t]+(\/[^`\n]+?)`?[ \t]*$/gm;
 const PAGE_TITLE = /<title[^>]*>([\s\S]*?)<\/title>/i;
 const FAILED_RESPONSE = /\\?"ok\\?"\s*:\s*false|\\?"isError\\?"\s*:\s*true|(?:^|\\n|")agops: /;
 
+const PR_COMMAND = /(?:^|&&|;|\n)\s*gh\s+pr\s+(?:create|edit)(?=\s|$)/;
+const PR_URL_LINE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9-]*\/(?!\.{1,2}\/)[a-z0-9_.-]+)\/pull\/([1-9][0-9]*)$/i;
+
+function pullRequestURLs(command, response) {
+  if (!PR_COMMAND.test(command) || response?.interrupted || response?.isError
+      || (response?.exitCode ?? response?.exit_code ?? 0) !== 0) return [];
+  const output = typeof response === 'string' ? response : response?.stdout;
+  if (typeof output !== 'string'
+      || /^Process exited with code (?!0(?:\s|$))\S+/m.test(output)) return [];
+  return output.split('\n').flatMap((line) => {
+    const match = PR_URL_LINE.exec(line.trim());
+    return match ? [`https://github.com/${match[1].toLowerCase()}/pull/${match[2]}`] : [];
+  });
+}
+
 function linkRoot() {
   const configured = process.env.AGOPS_STATE_DIR;
   const base = configured
@@ -597,6 +612,11 @@ export function captureLink(input, event, cwd, dependencies = {}) {
           // expand it; skip it and any path that is not a file.
           if (SHELL_SYNTAX.test(file) || readPage(file, readText).text === null) continue;
           addPage(file, plan, task ? unquote(task) : null);
+        }
+      }
+      if (ok) {
+        for (const url of pullRequestURLs(command, input.tool_response)) {
+          ensure().urls = pushNewest(record.urls, { url, at: nowIso() }, 'url');
         }
       }
       const keys = acliJiraKeys(command, jiraProjects());

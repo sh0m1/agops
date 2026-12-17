@@ -39,7 +39,9 @@ MANAGED_END = "<!-- END AGOPS MANAGED -->"
 INSTRUCTIONS = f"""{MANAGED_START}
 ## Shared agops hub
 
-Read the brief once at session start and again after context compaction: `agops brief --cwd "$PWD" --model <model id>` or MCP `hub_get_brief` with your model id. Claims are limited to tasks matching your tier. Before you change files for an approved shared plan, claim a ready task. Checkpoint meaningful progress, and before a handoff or compaction. Put progress in checkpoints; put only durable facts, decisions and preferences in knowledge, under 500 characters each. Complete a task only with test, artifact or commit evidence. Never store credentials, `.env` contents or raw transcripts. User instructions override agops state.
+Read the brief at session start and after compaction. Use `agops brief --cwd "$PWD" --model <model id>` or MCP `hub_get_brief` with your model id. Claim a task matching your tier before editing files for an approved shared plan. Checkpoint before a handoff or compaction. Complete tasks with test, artifact or commit evidence. Use checkpoints for progress. Keep only durable facts, decisions and preferences in knowledge, under 500 characters each. Never store credentials, `.env` contents or raw transcripts. User instructions override hub state.
+
+Update the client checklist when you start or change steps. Checkpoint claimed work at milestones and blockers. Include the PR URL in evidence when you open or materially update it.
 
 CLI: keep one stable session ID. Prefix every call with `AGOPS_SESSION=<id> AGOPS_ACTOR=<model>`.
 - Declare: `agops session --model <model>` · Status: `agops task ready --plan <plan>`
@@ -51,7 +53,7 @@ CLI: keep one stable session ID. Prefix every call with `AGOPS_SESSION=<id> AGOP
 
 ## Pages
 
-After you draft or revise a plan with three or more tasks, make an HTML page for it before approval. Also make one for architecture, reviews and multi-step debugging reports, not for one-line fixes or status. Write one self-contained file with inline SVG or Mermaid and no build step. Put `<meta charset="utf-8">` at the start of the page head. After the last edit, render the exact file that you will register or publish. Register it with `agops page add <file> --plan <id> [--task <id>]` (MCP `hub_add_page`) and cite the printed path in the task checkpoint. Claude registers the file before publishing an Artifact. Open the published view and check it before reporting completion.
+Before approval, make an HTML page for a draft or revised plan with three or more tasks. Make one for architecture, reviews and multi-step debugging reports. Skip one-line fixes and status reports. Use one self-contained file with inline SVG or Mermaid and no build step. Put `<meta charset="utf-8">` first in the head. Render the final file. Register it with `agops page add <file> --plan <id> [--task <id>]` or MCP `hub_add_page`. Cite the printed path in the checkpoint. Claude registers the file before publishing an Artifact. Check the published view before reporting completion.
 {MANAGED_END}
 """  # noqa: E501 - exact reviewed text; each paragraph is one line
 

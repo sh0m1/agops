@@ -661,11 +661,17 @@ list, and `q` closes the picker.
 The picker checks the configured document folders each time it opens. It caches the metadata of
 unchanged documents locally and reads new or changed files from their sources.
 
-**Pull requests** shows the PR for the pane's current branch, saved PR URLs, and PRs referenced
+**Pull requests** appears above Tasks. It shows the PR for the pane's current branch,
+saved PR URLs, and PRs referenced
 by any task or todo in the plan. Both standalone plans and linked sessions show the full task
 list and progress. The session's task is marked `[current]`. The picker checks GitHub in the
 background through `gh`.
 It verifies shorthand such as `owner/repo#42` before showing it as a pull request.
+The open popup reads pane steps, task checkpoints, and saved links every two seconds.
+The selected GitHub results refresh every 30 seconds. Press `r` from the left pane
+to refresh immediately. If the tmux agent status hook supplies a checklist step,
+the Details pane shows it above the latest checkpoint.
+The shell hook saves PR URLs from successful `gh pr create` and `gh pr edit` calls.
 Use Enter to open a PR or `y` to copy its URL.
 
 `agops sessions link PLAN [--task T] [--jira KEY ...]` sets a manual link that wins over claims;

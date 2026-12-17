@@ -20,6 +20,7 @@ REPO = r"[a-z0-9][a-z0-9-]*/(?!\.{1,2}(?:/|#|$))[a-z0-9_.-]+"
 URL = re.compile(rf"https?://github\.com/({REPO})/pull/([1-9][0-9]*)(?![\w-])", re.I)
 SHORTHAND = re.compile(rf"(?<![\w./-])({REPO}|[a-z0-9_.-]+)#([1-9][0-9]*)(?![\w-])", re.I)
 FIELDS = "url,title,state,isDraft"
+CACHE_SECONDS = 30
 
 
 @dataclass(frozen=True)
@@ -198,6 +199,7 @@ class Lookup:
         self.details: dict[PullRef, PullInfo | None] = {}
         self.branches: dict[tuple[str, str], PullInfo | None] = {}
         self.pending = False
+        self.cache_until = monotonic() + CACHE_SECONDS
         self.worker: Thread | None = None
 
     def close(self) -> None:
@@ -209,8 +211,10 @@ class Lookup:
         self, paths: tuple[str, ...], refs: Iterable[Mention], *, refresh: bool = False
     ) -> None:
         self.cancel.set()
-        if refresh:
+        now = monotonic()
+        if refresh or now >= self.cache_until:
             self.details, self.branches = {}, {}
+            self.cache_until = now + CACHE_SECONDS
         unique = tuple(dict.fromkeys(mention.ref for mention in refs))
         self.cancel = Event()
         self.updates = SimpleQueue()

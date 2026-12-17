@@ -8,15 +8,19 @@ from collections import Counter
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
+from queue import Empty, SimpleQueue
+from threading import Thread
+from time import monotonic
 from typing import TypeVar
 
-from .pull_requests import Lookup, Result
+from .pull_requests import CACHE_SECONDS, Lookup, Mention, Result
 from .session_view import (
     ANSI,
     FZF_MISSING,
     STYLES,
     DetailItem,
     Picker,
+    PickerSnapshot,
     color_wanted,
     current_pane,
     detail_rows,
@@ -26,6 +30,7 @@ from .session_view import (
 
 T = TypeVar("T")
 ENTER = ("\r", curses.KEY_ENTER)
+LOCAL_REFRESH_SECONDS = 2
 ColorMap = dict[str, int]
 Run = tuple[str, int, int]  # text, terminal attribute, display width
 
@@ -113,6 +118,13 @@ class PickerScreen:
         self.heading: list[str] = []
         self.lookup = lookup
         self.pr_result: Result | None = None
+        self.pr_selection: tuple[str | None, str | None, tuple[str, ...]] | None = None
+        self.pr_mentions: tuple[Mention, ...] = ()
+        self.pr_due = monotonic()
+        self.snapshot_due = monotonic() + LOCAL_REFRESH_SECONDS
+        self.snapshot_pending = False
+        self.snapshot_generation = 0
+        self.snapshots: SimpleQueue[tuple[int, PickerSnapshot | None]] = SimpleQueue()
         self.folded_plans: set[str] = set()
         self.reload_rows(selected)
 
@@ -158,13 +170,19 @@ class PickerScreen:
             self.selected_top = 0
             self.pr_result = None
         previous_cursor = self.right.cursor
-        refs = self.picker.view.pull_mentions.get(self.left.key, ())
+        refs = tuple(self.picker.view.pull_mentions.get(self.left.key, ()))
+        entry = self.entries.get(self.left.key)
         if self.lookup is not None and new_selection:
             paths = self.picker.view.pull_paths.get(self.left.key, ())
-            self.lookup.select(paths, refs, refresh=refresh_prs)
+            selection = (self.left.key, entry.get("session") if entry else None, paths)
+            if selection != self.pr_selection:
+                self.pr_result = None
+            if selection != self.pr_selection or refs != self.pr_mentions or refresh_prs:
+                self.lookup.select(paths, refs, refresh=refresh_prs)
+                self.pr_selection, self.pr_mentions = selection, refs
+                self.pr_due = monotonic() + CACHE_SECONDS
         self.items = {}
         self.right.rows = []
-        entry = self.entries.get(self.left.key)
         self.heading = pane_heading(entry, color=True) if entry else []
         if entry:
             occurrences: Counter[tuple[str, str, str]] = Counter()
@@ -242,7 +260,53 @@ class PickerScreen:
         self.load_details(keep=True, new_selection=False)
         return True
 
+    def _read_snapshot(self, generation: int) -> None:
+        snapshot = None
+        try:
+            snapshot = self.picker.read_snapshot()
+        except (OSError, ValueError):
+            # A local read can race with a hub update or a stopped tmux server.
+            pass
+        finally:
+            self.snapshots.put((generation, snapshot))
+
+    def poll_snapshot(self) -> bool:
+        try:
+            generation, snapshot = self.snapshots.get_nowait()
+        except Empty:
+            return False
+        self.snapshot_pending = False
+        if snapshot is None or generation != self.snapshot_generation:
+            return False
+        picker = self.picker
+        changed = (
+            snapshot.entries != picker.entries
+            or snapshot.plans != picker.plan_rows
+            or snapshot.jira != picker.jira
+            or snapshot.view.pull_paths != picker.view.pull_paths
+            or snapshot.view.pull_mentions != picker.view.pull_mentions
+        )
+        picker.apply_snapshot(snapshot)
+        if changed:
+            self.reload_rows(self.left.key)
+        return changed
+
+    def poll_updates(self) -> bool:
+        redraw = self.poll_snapshot()
+        now = monotonic()
+        if not self.snapshot_pending and now >= self.snapshot_due:
+            self.snapshot_pending = True
+            self.snapshot_due = now + LOCAL_REFRESH_SECONDS
+            worker = Thread(
+                target=self._read_snapshot, args=(self.snapshot_generation,), daemon=True
+            )
+            worker.start()
+        if self.lookup and not self.lookup.pending and now >= self.pr_due:
+            self.load_details(keep=True, refresh_prs=True)
+        return self.poll_prs() or redraw
+
     def refresh(self, mode: str = "background") -> None:
+        self.snapshot_generation += 1
         self.picker.load(mode, previews=False)
         self.left.marks.clear()
         self.right.marks.clear()
@@ -597,7 +661,7 @@ def run_screen(picker: Picker) -> int:
         status = ""
         redraw = True
         while True:
-            redraw = screen.poll_prs() or redraw
+            redraw = screen.poll_updates() or redraw
             if picker.status:
                 status, picker.status = picker.status, None
             if redraw:
@@ -607,14 +671,12 @@ def run_screen(picker: Picker) -> int:
                 except curses.error:
                     # A resize can invalidate the dimensions between getmaxyx and drawing.
                     window.clearok(True)
-            window.timeout(100 if lookup.pending else -1)
+            window.timeout(100 if lookup.pending or screen.snapshot_pending else 250)
             try:
                 key = window.get_wch()
             except curses.error:
-                if lookup.pending:
-                    redraw = False
-                    continue
-                return
+                redraw = False
+                continue
             redraw = True
             if key == curses.KEY_RESIZE:
                 continue

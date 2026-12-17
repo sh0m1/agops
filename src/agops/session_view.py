@@ -76,6 +76,8 @@ PANE_FIELDS = (
     "claude_title",
     "codex_session",
     "link_session",
+    "claude_progress",
+    "codex_progress",
 )
 LINK_SESSION_OPTION = "@agops_link_session"
 PANE_FORMAT = "\t".join(
@@ -90,6 +92,8 @@ PANE_FORMAT = "\t".join(
         "#{@claude_title}",
         "#{@codex_session}",
         f"#{{{LINK_SESSION_OPTION}}}",
+        "#{@claude_progress}",
+        "#{@codex_progress}",
     )
 )
 CODEX_MARKER = re.compile(r" \| ([\w-]{8,64})\.\.\.$")
@@ -151,6 +155,8 @@ class Pane:
     claude_title: str = ""
     codex_session: str = ""
     link_session: str = ""
+    claude_progress: str = ""
+    codex_progress: str = ""
 
     @property
     def marker(self) -> tuple[str, str] | None:
@@ -169,10 +175,17 @@ class Pane:
     @property
     def codex_prefix(self) -> str | None:
         """The leading part of the Codex session id that tmux-agent-status put on the pane."""
-        if self.codex_session:
-            return self.codex_session.removesuffix("...") or None
         found = CODEX_MARKER.search(self.title)
-        return found.group(1) if found else None
+        return found.group(1) if found else self.codex_session.removesuffix("...") or None
+
+    @property
+    def progress(self) -> str:
+        if self.agent == "claude":
+            return self.claude_progress
+        marker = CODEX_MARKER.search(self.title)
+        if self.agent == "codex" and marker and self.codex_session.removesuffix("...") == marker[1]:
+            return self.codex_progress
+        return ""
 
     @property
     def session(self) -> str | None:
@@ -238,6 +251,9 @@ def parse_panes(output: str) -> list[Pane]:
     panes: list[Pane] = []
     for line in output.splitlines():
         fields = line.split("\t")
+        # Rows recorded before checklist fields were added have no progress.
+        if len(fields) == len(PANE_FIELDS) - 2:
+            fields += ["", ""]
         if len(fields) != len(PANE_FIELDS):
             continue
         panes.append(Pane(**dict(zip(PANE_FIELDS, fields, strict=True))))
@@ -533,6 +549,7 @@ class SessionView:
             "session": (record or {}).get("session") or pane.session,
             "name": pane.name,
             "agent_status": pane.codex_heading[1] if pane.agent == "codex" else None,
+            "agent_progress": pane.progress,
             "cwd": pane.cwd,
             "project": project,
             "linked": record is not None,
@@ -940,6 +957,8 @@ def detail_rows(
         return paint("muted", text)
 
     rows: list[Row] = []
+    if progress := entry.get("agent_progress"):
+        rows.append((label("step") + collapse(progress), None))
     if next_action := entry.get("next_action"):
         rows.append((label("next") + collapse(next_action), None))
     if checkpoint := entry.get("checkpoint"):
@@ -1016,6 +1035,24 @@ def detail_rows(
             else "(none; link one with L or `agops sessions link <plan>`)"
         )
         rows.append((label("plan") + paint("muted", none), None))
+    pulls = pull_requests.visible_pulls(pr_mentions, pr_result or pull_requests.Result({}))
+    if pulls or (pr_result and pr_result.unavailable):
+        rows += heading("Pull requests")
+    for ref, info, sources in pulls:
+        status = info.state if info else ""
+        status_color = {"draft": "muted", "merged": "plan", "closed": "red"}.get(status, "green")
+        shown_status = state(status, status_color) if status else ""
+        title = info.title if info else ""
+        name = paint("key", ref.label)
+        line = "  " + "  ".join(part for part in (name, shown_status, title) if part)
+        full = [label("PR") + name]
+        full += [label("status") + shown_status] if shown_status else []
+        full += [label("title") + title] if title else []
+        full += [label("source") + ", ".join(sources), label("url") + paint("url", ref.url)]
+        full += ["", hint("enter opens the pull request; y copies the URL")]
+        rows.append((line, DetailItem("url", ref.url, ref.url, tuple(full), section="pulls")))
+    if pr_result and pr_result.unavailable:
+        rows.append(("  " + hint("Some GitHub lookups were unavailable"), None))
     tasks = entry.get("tasks") or []
     if tasks:
         rows += heading(f"Tasks ({len(tasks)} hidden)" if tasks_folded else "Tasks")
@@ -1075,24 +1112,6 @@ def detail_rows(
         full += [label("note") + note] if problem else []
         full += ["", hint("enter opens the issue; y copies the key")]
         rows.append((line, DetailItem("jira", key, key, tuple(full), section="jira")))
-    pulls = pull_requests.visible_pulls(pr_mentions, pr_result or pull_requests.Result({}))
-    if pulls or (pr_result and pr_result.unavailable):
-        rows += heading("Pull requests")
-    for ref, info, sources in pulls:
-        status = info.state if info else ""
-        status_color = {"draft": "muted", "merged": "plan", "closed": "red"}.get(status, "green")
-        shown_status = state(status, status_color) if status else ""
-        title = info.title if info else ""
-        name = paint("key", ref.label)
-        line = "  " + "  ".join(part for part in (name, shown_status, title) if part)
-        full = [label("PR") + name]
-        full += [label("status") + shown_status] if shown_status else []
-        full += [label("title") + title] if title else []
-        full += [label("source") + ", ".join(sources), label("url") + paint("url", ref.url)]
-        full += ["", hint("enter opens the pull request; y copies the URL")]
-        rows.append((line, DetailItem("url", ref.url, ref.url, tuple(full), section="pulls")))
-    if pr_result and pr_result.unavailable:
-        rows.append(("  " + hint("Some GitHub lookups were unavailable"), None))
     if entry.get("pages"):
         rows += heading("Pages (this session" + ("; plan cancelled)" if cancelled else ")"))
     for page, present in pages_present(entry.get("pages") or []):
@@ -1781,6 +1800,15 @@ def vim_options(
     return options
 
 
+@dataclass
+class PickerSnapshot:
+    view: SessionView
+    panes: dict[str, Pane]
+    entries: list[dict[str, Any]]
+    plans: list[dict[str, Any]]
+    jira: dict[str, dict[str, Any]]
+
+
 class Picker:
     """The `sessions pick` popup: an fzf list of the agent panes and its key actions.
 
@@ -1830,26 +1858,12 @@ class Picker:
 
     def load(self, refresh: str = "background", *, previews: bool = True) -> None:
         """Read the panes, links, hub and caches, then prepare the requested previews."""
-        self.view = SessionView(self.hub, self.runner)  # a cancel changes the plans
-        records = list_links()
-        # A Codex pane often has no marker until this sets one; without it the pane is hidden.
-        backfill_markers(records, self.runner)
-        panes = [pane for pane in agent_panes(list_panes(self.runner)) if PANE_ID.match(pane.pane)]
-        self.panes = {pane.pane: pane for pane in panes}
-        entries = [self.view.entry(pane, match_record(pane, records)) for pane in panes]
-        plans = self.view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
-        self.view.enrich([*entries, *plans], cache_docs=True, overview=True)
-        self.entries, self.plan_rows = entries, plans
-        self.rows = [*entries, *([None, *plans] if plans else [])]
-        self.attention = self.attention_items()
+        self.apply_snapshot(self.read_snapshot(refresh, live=False))
         set_labels(self.entries, self.runner, prune=True)
-        shown = [row for row in self.rows if row]
-        keys = [item["key"] for entry in shown for item in entry.get("jira") or []]
-        self.jira = jira_cache.status(keys, refresh) if keys else {}
         if self.preview_dir is None:
             self.preview_dir = Path(tempfile.mkdtemp(prefix="agops-pick-"))
         if previews:
-            for entry in shown:
+            for entry in (row for row in self.rows if row):
                 (self.preview_dir / f"{entry['pane']}.txt").write_text(
                     render(
                         entry, self.jira, color=True,
@@ -1857,6 +1871,33 @@ class Picker:
                     ),
                     encoding="utf-8",
                 )
+
+    def read_snapshot(self, refresh: str = "never", *, live: bool = True) -> PickerSnapshot:
+        """Read a fresh view. A live read can run off the terminal thread."""
+        view = SessionView(self.hub, self.runner)
+        records = list_links()
+        if live:
+            output = tmux("list-panes", "-a", "-F", PANE_FORMAT, runner=self.runner)
+            if output is None:
+                raise OSError("Could not read the tmux panes")
+            listed = parse_panes(output)
+        else:
+            backfill_markers(records, self.runner)
+            listed = list_panes(self.runner)
+        panes = {pane.pane: pane for pane in agent_panes(listed) if PANE_ID.match(pane.pane)}
+        entries = [view.entry(pane, match_record(pane, records)) for pane in panes.values()]
+        plans = view.plan_entries(entry["plan"] for entry in entries if entry["plan"])
+        view.enrich([*entries, *plans], cache_docs=True, overview=True)
+        keys = [item["key"] for entry in (*entries, *plans) for item in entry.get("jira") or []]
+        jira = jira_cache.status(keys, refresh) if keys else {}
+        return PickerSnapshot(view, panes, entries, plans, jira)
+
+    def apply_snapshot(self, snapshot: PickerSnapshot) -> None:
+        self.view, self.panes = snapshot.view, snapshot.panes
+        self.entries, self.plan_rows = snapshot.entries, snapshot.plans
+        self.rows = [*self.entries, *([None, *self.plan_rows] if self.plan_rows else [])]
+        self.jira = snapshot.jira
+        self.attention = self.attention_items()
 
     def cleanup(self) -> None:
         if self.preview_dir is not None:

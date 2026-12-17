@@ -108,3 +108,47 @@ def test_switching_rows_discards_late_results(monkeypatch: pytest.MonkeyPatch) -
     current = pr.Result({}, pr.PullRef("owner/new", "2"), done=True)
     lookup.updates.put(current)
     assert lookup.poll() == current and not lookup.pending
+
+
+def test_branch_miss_expires_so_a_new_pr_can_appear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr.shutil, "which", lambda _: "/fake/gh")
+    now = 0.0
+    opened = False
+    ref = pr.PullRef("owner/repo", "42")
+
+    class InlineThread:
+        def __init__(self, *, target, args, daemon):
+            self.target, self.args = target, args
+
+        def start(self):
+            self.target(*self.args)
+
+    def command(args, cwd, env, cancel):
+        if args[0] == "git":
+            output = {
+                "rev-parse": str(tmp_path),
+                "branch": "fix/picker",
+                "remote": "origin git@github.com:Owner/Repo.git (fetch)",
+            }[args[1]]
+            return CompletedProcess(args, 0, output, "")
+        if not opened:
+            return CompletedProcess(args, 1, "", "no pull requests found")
+        data = {"url": ref.url, "title": "New PR", "state": "OPEN", "isDraft": False}
+        return CompletedProcess(args, 0, json.dumps(data), "")
+
+    monkeypatch.setattr(pr, "Thread", InlineThread)
+    monkeypatch.setattr(pr, "command", command)
+    monkeypatch.setattr(pr, "monotonic", lambda: now)
+    lookup = pr.Lookup()
+    lookup.select((str(tmp_path),), ())
+    assert lookup.poll().branch is None
+
+    opened = True
+    lookup.select((str(tmp_path),), ())
+    assert lookup.poll().branch is None
+
+    now += pr.CACHE_SECONDS
+    lookup.select((str(tmp_path),), ())
+    assert lookup.poll().branch == ref

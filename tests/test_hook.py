@@ -462,6 +462,24 @@ def test_capture_skips_failed_commands_and_tool_errors(tmp_path: Path) -> None:
     assert (record["plan"], record["task"], record["source"]) == ("other-plan", "t2", "claim")
 
 
+def test_capture_saves_pr_urls_from_successful_shell_results(tmp_path: Path) -> None:
+    url = "https://github.com/example/repo/pull/42"
+    unrelated = "https://github.com/example/repo/pull/43"
+    results = run_capture(
+        [
+            tool("Bash", {"command": "gh pr create"}, {"stdout": url.upper(), "stderr": unrelated}),
+            tool("Bash", {"command": "cd /work && gh pr edit 42"}, f"Final output:\n{url}"),
+            tool("Bash", {"command": "gh pr edit 43"}, f"Process exited with code 1\n{unrelated}"),
+            tool("Bash", {"command": "cat file"}, {"stdout": unrelated}),
+            tool("Bash", {"command": "gh pr create"}, {"stdout": unrelated, "interrupted": True}),
+        ],
+        tmp_path,
+    )
+    assert results["changed"] == [True, True, False, False, False]
+    record, = results["records"].values()
+    assert [item["url"] for item in record["urls"]] == [url]
+
+
 def test_capture_html_edits_take_the_plan_from_meta_or_file_name(tmp_path: Path) -> None:
     named = "/work/pages/shared-plan-extra-design.html"
     tagged = "/work/pages/notes.html"

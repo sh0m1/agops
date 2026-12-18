@@ -611,8 +611,16 @@ Once a session is declared, the brief hides tasks of other tiers and counts them
 `agops sessions list|show|pick|link|labels` shows each agent pane in tmux with its plan, task, Jira
 keys, pages, and Artifacts. The hook marks each agent pane with `@agops_link_session`, and the
 picker finds panes by it; `tmux-agent-status` is optional. `agops setup` does not edit
-`~/.tmux.conf`, so add the binding yourself: bind `prefix a` to `display-popup -E -w 90% -h 85% -T " agent sessions "
-"agops sessions pick"`. The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
+`~/.tmux.conf`. Add this binding for `prefix a` with tmux 3.3 or later.
+
+```tmux
+bind a display-popup -E -w 90% -h 85% -T " agent sessions " "agops sessions pick"
+```
+
+See [update an existing installation](../README.md#update-an-existing-installation) to install the
+picker on another machine.
+
+The picker opens in vim-style normal mode: `j`/`k`/`g`/`G` move,
 `enter` jumps to the pane. Press `L`, paste a web URL, and press Enter to save it to the session.
 Press `l` or `o` to move into the details on the right.
 `J` opens the most recently saved URL or opens Jira when there is no saved URL.

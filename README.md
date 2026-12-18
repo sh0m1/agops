@@ -42,7 +42,8 @@ profile's Git clone somewhere other than the default (`~/.local/share/agops/repo
 `setup` adds bounded managed blocks to the Codex and Claude user instruction files and registers
 the MCP server with whichever of `codex` and `claude` are on `PATH` (others are reported as
 skipped, not errors). Existing configuration is preserved and backed up before it is changed.
-Re-run the one-liner (or plain `agops setup`) to upgrade; the remote is remembered.
+Re-run the one-liner to upgrade. The remote is remembered. `agops setup` configures the installed
+version. See [update an existing installation](#update-an-existing-installation) for `uv tool` updates.
 `agops doctor` and `agops scan` remain available for later health checks; `--json` gives
 machine-readable output.
 
@@ -125,6 +126,18 @@ Routing resolves through the hub's registered projects, so run `agops project re
 [--workspace NAME]` for the repositories you want watched. A hook defect never blocks a session:
 errors are reported and the event is allowed. `AGOPS_HOOK_STATE_DIR` overrides where per-session
 state is kept.
+
+## Update an existing installation
+
+For an existing `uv tool` installation, update agops on each machine.
+
+```sh
+uv tool install --force --refresh git+https://github.com/sh0m1/agops@main
+agops sessions pick --dry-run
+```
+
+Install `tmux` and `fzf`. Then run `agops sessions pick` inside tmux. The update leaves your hub
+configuration in place. Pins and live panes stay local to each machine.
 
 ## tmux session overview
 

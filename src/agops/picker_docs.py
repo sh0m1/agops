@@ -350,6 +350,12 @@ class DocsScreen:
             return "back"
         elif key in ("q", "\x03"):
             return "quit"
+        elif key in ("j", "l") and re.fullmatch(r"month:\d{4}-\d{2}", old or ""):
+            month = old.removeprefix("month:")
+            self.expanded.add(month)
+            self.rebuild()
+            if key == "j":
+                self.left.move(1)
         elif key in ("j", curses.KEY_DOWN, "k", curses.KEY_UP):
             self.left.move(1 if key in ("j", curses.KEY_DOWN) else -1)
         elif key in ("g", "G"):
@@ -452,7 +458,10 @@ class DocsScreen:
             except ValueError:
                 label = month
             dates = sorted(d.get("date") for d in docs if d.get("date") and d.get("date") != "-")
-            lines = [tint("heading", label), f"{len(docs)} documents  ·  Enter: expand or collapse"]
+            hint = "Enter: expand or collapse"
+            if re.fullmatch(r"\d{4}-\d{2}", month):
+                hint += "  ·  l: expand  j: expand and move"
+            lines = [tint("heading", label), f"{len(docs)} documents  ·  {hint}"]
             if dates:
                 lines.append(f"{short_date(dates[0])} – {short_date(dates[-1])}")
 

@@ -312,3 +312,32 @@ def test_remote_views_group_search_and_open(monkeypatch, tmp_path):
     view.action("4")
     assert view.match_count == 4
     assert "month:example/repo" in [r.key for r in view.left.visible]
+
+
+def test_month_navigation_expands_and_preserves_selection(monkeypatch, tmp_path):
+    import curses
+
+    view, opened, _ = screen(monkeypatch, tmp_path)
+    view.action("j")
+    assert view.left.key == "month:2020-01"
+    view.left.marks.add("page:/tmp/report.html")
+    assert "l: expand" in view.preview()
+    view.action("l")
+    assert view.left.key == "month:2020-01"
+    assert "page:/tmp/old.html" in [row.key for row in view.left.visible]
+    view.action("l")
+    assert view.left.key == "month:2020-01"
+    view.action("j")
+    assert view.left.key == "page:/tmp/old.html"
+    assert view.left.marks == {"page:/tmp/report.html"}
+    view.action("u")
+    view.action("l")
+    assert opened == ["/tmp/old.html"]
+    view.action("k")
+    view.action("\r")
+    assert "page:/tmp/old.html" not in [row.key for row in view.left.visible]
+    view.action(curses.KEY_DOWN)
+    assert "2020-01" not in view.expanded
+    view.action("k")
+    view.action("j")
+    assert view.left.key == "page:/tmp/old.html"

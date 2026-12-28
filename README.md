@@ -253,7 +253,8 @@ and title share a row. Search includes folded months.
 
 | Key | Action |
 |---|---|
-| `enter`, `l`, `o` | Open the local page first, or the Artifact; Enter folds a month |
+| `enter`, `l`, `o` | Open the local page first, or the Artifact; Enter folds a group |
+| `l`, `j` on a month | Expand the month; `j` also selects its first document |
 | `A` | Open the Artifact |
 | `y`, `n` | Copy the default path or URL; open the plan note |
 | `P`, `x`, `X` | Toggle favorite; hide or restore locally; toggle hidden view |

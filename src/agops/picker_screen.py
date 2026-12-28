@@ -211,11 +211,20 @@ class PickerScreen:
         order = {
             name: index
             for index, name in enumerate(
-                ("Pinned", "Needs you", "Working", "Ready", "Review idle", "Other")
+                ("Pinned", "Needs you", "Working", "Idle", "Plans", "Review idle", "Other")
             )
         }
         if self.group != "default":
-            entries.sort(key=lambda row: (order.get(group_name(row), 4), group_name(row)))
+
+            def sort_key(row):
+                moment = sv.local_time(row.get("updated"))
+                return (
+                    order.get(group_name(row), 6),
+                    group_name(row),
+                    -moment.timestamp() if moment else float("inf"),
+                )
+
+            entries.sort(key=sort_key)
         else:
             entries.sort(key=lambda row: group_name(row) != "Pinned")
         self.left.rows = []
@@ -236,7 +245,7 @@ class PickerScreen:
                     ScreenRow(
                         None,
                         tint(
-                            {"Needs you": "yellow", "Working": "task", "Ready": "blue"}.get(
+                            {"Needs you": "yellow", "Working": "task", "Idle": "blue"}.get(
                                 group, "heading"
                             ),
                             f"{group} {sum(group_name(item) == group for item in entries)}",
@@ -245,7 +254,7 @@ class PickerScreen:
                 )
             last_group = group
             bucket = row.get("bucket", "Other")
-            glyph = {"Needs you": "!", "Working": "●", "Ready": "○"}.get(bucket, "·")
+            glyph = {"Needs you": "!", "Working": "●", "Idle": "○"}.get(bucket, "·")
             agent = row.get("agent") or row.get("kind") or "pane"
             title = row.get("summary") or row.get("target") or row["pane"]
             age = ""
@@ -264,7 +273,7 @@ class PickerScreen:
                     )
                 except (ValueError, TypeError):
                     pass
-            color = {"Needs you": "yellow", "Working": "task", "Ready": "blue"}.get(bucket, "muted")
+            color = {"Needs you": "yellow", "Working": "task", "Idle": "blue"}.get(bucket, "muted")
             if row["pane"].startswith("blocker-"):
                 color = "red"
             agent_style = agent if agent in ("codex", "claude") else "plan"
@@ -574,13 +583,16 @@ class PickerScreen:
         self.height = max(1, selected_y - 4)
         window.vline(1, split, curses.ACS_VLINE, body_bottom - 1)
         labels = [f"{'[All]' if not self.attention else 'All'} {sum(self.counts.values())}"]
-        for name, color in (
+        groups = (("Parked", "muted"),) if self.parked else (
             ("Needs you", "yellow"),
             ("Working", "task"),
-            ("Ready", "blue"),
+            ("Idle", "blue"),
+            ("Plans", "muted"),
+            ("Review idle", "muted"),
             ("Other", "muted"),
-        ):
-            if name == "Other" and not self.counts[name]:
+        )
+        for name, color in groups:
+            if name in {"Other", "Review idle"} and not self.counts[name]:
                 continue
             label = f"[{name}]" if name == "Needs you" and self.attention else name
             labels.append(tint(color, f"{label} {self.counts[name]}"))

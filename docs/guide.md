@@ -648,9 +648,11 @@ calls with an Artifact URL in `~/.local/state/agops/artifacts.jsonl`. `AGOPS_STA
 the index directory. It finds the plan from a known `agops-plan` meta tag first, then the session's
 link. The index is never pruned. `agops sessions pick --dry-run` reports `docs_ms` for the docs load.
 
-The header counts **Needs you**, **Working**, **Ready**, and **Other** rows. Needs you means
-an explicit Codex input prompt, a plan approval, or a blocked task. Working includes working,
-thinking, and starting sessions. Other includes waiting and unknown states. Add `activity` to the
+The header counts **Needs you**, **Working**, **Idle**, **Plans**, and **Review idle** rows.
+Needs you includes Claude and Codex input prompts, plan approvals, and blocked tasks. Working
+includes active sessions and Claude shell commands. Idle includes ready sessions and sessions
+without verified state; details mark unverified state. Plans lists standalone plans. Review idle
+lists older inactive plans. Rows in each group show the most recent activity first. Add `activity` to the
 Codex terminal title to show input prompts. Approval and blocker rows appear inline alongside
 linked panes. Press `a` to filter Needs you and `esc` to return. The preview shows checkpoints
 and evidence. A row shows time since its last recorded update or checkpoint when available.

@@ -277,3 +277,15 @@ def test_parked_view_opens_details_and_resumes(monkeypatch):
     assert resumed[0]["plan"] == "p"
     view.action("S", lambda fn, *args: fn(*args))
     assert view.left.key == "%1"
+
+
+def test_status_groups_sort_newest_first_and_preserve_selection(monkeypatch):
+    view = screen(monkeypatch)
+    monkeypatch.setattr(picker_screen.picker_data, "rows", lambda picker: [
+        {"pane": "%1", "bucket": "Working", "summary": "old", "updated": "2020-01-01T00:00:00Z"},
+        {"pane": "%2", "bucket": "Working", "summary": "new", "updated": "2022-01-01T00:00:00Z"},
+        {"pane": "%3", "bucket": "Working", "summary": "unknown"},
+    ])
+    view.reload_rows("%1")
+    assert [row.key for row in view.left.visible if row.key] == ["%2", "%1", "%3"]
+    assert view.left.key == "%1"

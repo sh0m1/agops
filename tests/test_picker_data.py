@@ -19,7 +19,7 @@ def test_actions_preserve_pane_and_have_distinct_keys():
     found = data.rows(picker)
     assert len(found) == 3
     assert len({row["pane"] for row in found}) == 3
-    assert found[0]["bucket"] == "Other"
+    assert found[0]["bucket"] == "Idle"
     assert all(row["bucket"] == "Needs you" for row in found[1:])
     assert found[2]["next_action"].startswith("reason")
     assert found[2]["summary"] == "Blocked · Task"
@@ -195,7 +195,7 @@ def test_idle_review_excludes_live_claim():
     view = SimpleNamespace(plans={"p": info}, states={"p": state})
     row = {"pane": "plan-p", "plan": "p", "kind": "plan"}
     picker = SimpleNamespace(view=view, entries=[], plan_rows=[row], action_rows=[])
-    assert data.rows(picker)[0]["bucket"] == "Other"
+    assert data.rows(picker)[0]["bucket"] == "Plans"
 
 
 def test_park_confirmation_and_partial_failure(monkeypatch):
@@ -226,3 +226,49 @@ def test_park_guard_blocks_agent_session(monkeypatch):
     picker.notify = lambda message: None
     assert not picker.park([{"plan": "p"}])
     assert not picker.resume([{"plan": "p"}])
+
+
+def test_claude_native_states_and_fallback(tmp_path, monkeypatch):
+    import json
+
+    from agops import session_view as sv
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    (folder / "1.json").write_text(json.dumps({
+        "sessionId": "exact-id", "status": "shell", "updatedAt": 1000,
+        "statusUpdatedAt": 2000,
+    }))
+    (folder / "2.json").write_text(json.dumps({
+        "sessionId": "waiting", "status": "busy", "waitingFor": "permission prompt",
+    }))
+    (folder / "3.json").write_text("{")
+    states = sv.claude_states()
+    assert states["exact-id"] == ("Working", "1970-01-01T00:00:02+00:00")
+    assert states["waiting"][0] == "Action Required"
+    pane = sv.Pane("%1", "s", "w", "claude", "/", "title", claude_session="exact")
+    assert sv.pane_status(pane, states) == ("Idle", None, False)
+
+
+def test_native_status_change_refreshes_fast_path(tmp_path, monkeypatch):
+    import json
+
+    from agops import session_view as sv
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    path = folder / "1.json"
+    path.write_text(json.dumps({"sessionId": "abc", "status": "idle"}))
+    pane = sv.Pane("%1", "s", "w", "claude", "/", "title", claude_session="abc")
+    picker = SimpleNamespace(
+        runner=None, hub=SimpleNamespace(root=tmp_path), panes={"%1": pane},
+        entries=[{"pane": "%1", "link_updated_at": None}], attention_items=lambda: [],
+    )
+    picker._local_signature = data._signature(picker, [pane])
+    monkeypatch.setattr(sv, "tmux", lambda *args, **kwargs: "output")
+    monkeypatch.setattr(sv, "parse_panes", lambda _: [pane])
+    path.write_text(json.dumps({"sessionId": "abc", "status": "waiting"}))
+    assert data.poll_local(picker)
+    assert picker.entries[0]["agent_status"] == "Action Required"

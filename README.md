@@ -191,9 +191,11 @@ The Codex row shows its run state and conversation title. Add the `activity` ite
 terminal_title = ["app-name", "run-state", "task-progress", "thread-name", "activity", "project-name", "session-id"]
 ```
 
-The header counts all rows by status. **Needs you** includes explicit Codex input prompts,
-plan approvals, and blocked tasks. **Working** includes working, thinking, and starting sessions.
-**Ready** includes ready sessions. **Other** includes unknown and waiting states. Press `a` to
+The header counts all rows by status. **Needs you** includes Claude and Codex input prompts,
+plan approvals, and blocked tasks. **Working** includes active sessions, including Claude shell
+commands. **Idle** includes ready sessions and sessions without verified state. **Plans** lists
+standalone plans; **Review idle** lists older inactive plans. The details mark unverified state.
+Rows in each group show the most recent activity first. Press `a` to
 filter Needs you and `esc` to return. Approval and blocker rows appear inline, even when a plan
 has a linked pane. A row shows time since its last recorded update or checkpoint when available.
 

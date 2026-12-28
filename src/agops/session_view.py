@@ -12,6 +12,7 @@ never stored.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -22,7 +23,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -221,6 +222,61 @@ class Pane:
         # Claude Code prefixes its pane title with a status glyph.
         title = re.sub(r"^[^\w(\[]+\s*", "", title).strip()
         return title or self.window
+
+
+def claude_states() -> dict[str, tuple[str, str | None]]:
+    """Read native Claude session state, keyed by its exact session ID."""
+    folder = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "sessions"
+    states: dict[str, tuple[str, str | None]] = {}
+    for path in folder.glob("*.json"):
+        if not path.stem.isdigit():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or not isinstance(data.get("sessionId"), str):
+                continue
+            raw = data.get("status")
+            waiting = data.get("waitingFor")
+            status = (
+                "Action Required"
+                if waiting in {"permission", "input", "permission prompt", "input needed"}
+                or raw == "waiting"
+                else "Working"
+                if raw in {"busy", "running", "shell"}
+                else "Idle"
+                if raw == "idle"
+                else None
+            )
+            if status is None:
+                continue
+            times = [
+                value
+                for value in (data.get("updatedAt"), data.get("statusUpdatedAt"))
+                if isinstance(value, int | float) and not isinstance(value, bool)
+            ]
+            try:
+                updated = (
+                    datetime.fromtimestamp(max(times) / 1000, UTC).isoformat() if times else None
+                )
+            except (ValueError, OverflowError, OSError):
+                updated = None
+            session = data["sessionId"]
+            if session not in states or (updated or "") > (states[session][1] or ""):
+                states[session] = status, updated
+        except (OSError, ValueError, TypeError):
+            continue
+    return states
+
+
+def pane_status(
+    pane: Pane, states: dict[str, tuple[str, str | None]]
+) -> tuple[str, str | None, bool]:
+    if pane.agent == "claude" and pane.session in states:
+        status, updated = states[pane.session]
+        return status, updated, True
+    if pane.agent == "codex" and pane.codex_heading[1]:
+        return pane.codex_heading[1], None, True
+    return "Idle", None, False
 
 
 def tmux(*args: str, runner: Runner | None = None) -> str | None:
@@ -498,6 +554,10 @@ class SessionView:
         matches = self._github_repos.get(name, set())
         return next(iter(matches)) if len(matches) == 1 else None
 
+    @cached_property
+    def claude_states(self) -> dict[str, tuple[str, str | None]]:
+        return claude_states()
+
     @property
     def plans(self) -> dict[str, PlanInfo]:
         if self._plans is None:
@@ -537,13 +597,19 @@ class SessionView:
             or self.project_for(pane.cwd)
             or self.project_for(str((record or {}).get("cwd") or ""))
         )
+        agent_status, status_updated_at, status_verified = pane_status(pane, self.claude_states)
         entry: dict[str, Any] = {
             "pane": pane.pane,
             "target": pane.target,
             "agent": pane.agent,
             "session": (record or {}).get("session") or pane.session,
             "name": pane.name,
-            "agent_status": pane.codex_heading[1] if pane.agent == "codex" else None,
+            "agent_status": agent_status,
+            "status_updated_at": status_updated_at,
+            "updated_at": max(
+                filter(None, ((record or {}).get("updated_at"), status_updated_at)), default=None
+            ),
+            "status_verified": status_verified,
             "cwd": pane.cwd,
             "project": project,
             "linked": record is not None,
@@ -892,7 +958,12 @@ def pane_heading(entry: dict[str, Any], color: bool = False) -> list[str]:
         return [paint("name", entry["name"]), paint("muted", " · ").join(meta)]
     meta = [paint(entry["agent"] if entry["agent"] in STYLES else "muted", entry["agent"])]
     if status := entry.get("agent_status"):
-        meta.append(paint("yellow" if status == "Action Required" else "muted", status))
+        meta.append(
+            paint(
+                "yellow" if status == "Action Required" else "muted",
+                status if entry.get("status_verified", True) else f"{status} (unverified)",
+            )
+        )
     meta += [paint("muted", part) for part in (entry["target"], entry["pane"])]
     if entry.get("session"):
         meta.append(paint("muted", str(entry["session"])[:8]))

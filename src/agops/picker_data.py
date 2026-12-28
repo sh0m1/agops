@@ -20,7 +20,11 @@ def picker_entries(
     for pane in panes:
         record = sv.match_record(pane, records)
         entry = view.entry(pane, record)
-        entry["updated_at"] = (record or {}).get("updated_at")
+        entry["link_updated_at"] = (record or {}).get("updated_at")
+        entry["updated_at"] = max(
+            filter(None, ((record or {}).get("updated_at"), entry.get("status_updated_at"))),
+            default=None,
+        )
         entries.append(entry)
     return entries
 
@@ -105,10 +109,10 @@ def rows(picker: Any) -> list[dict[str, Any]]:
             bucket = "Needs you"
         elif status in {"Working", "Thinking", "Starting"}:
             bucket = "Working"
-        elif status == "Ready":
-            bucket = "Ready"
+        elif entry.get("kind") == "plan":
+            bucket = "Plans"
         else:
-            bucket = "Other"
+            bucket = "Idle"
         summary = entry.get("name") or entry.get("plan") or ""
         if bucket == "Needs you" and entry.get("kind") == "plan":
             summary = entry.get("action_summary") or summary
@@ -177,6 +181,7 @@ def _signature(picker: Any, panes: list[sv.Pane]) -> tuple[Any, ...]:
     except OSError:
         links_mtime = None
 
+    states = sv.claude_states()
     pane_state = tuple(
         (
             p.pane,
@@ -188,7 +193,7 @@ def _signature(picker: Any, panes: list[sv.Pane]) -> tuple[Any, ...]:
             p.agent,
             p.session,
             p.link_session,
-            p.codex_heading[1] if p.agent == "codex" else None,
+            sv.pane_status(p, states),
         )
         for p in panes
     )
@@ -221,11 +226,18 @@ def poll_local(picker: Any) -> bool:
             return p.pane, p.agent, p.session, p.cwd, p.link_session
 
         if list(map(identity, prior_panes)) == list(map(identity, panes)):
+            states = sv.claude_states()
             for pane in panes:
-                old[pane.pane].update(
+                status, updated, verified = sv.pane_status(pane, states)
+                entry = old[pane.pane]
+                link_time = entry.get("link_updated_at")
+                entry.update(
                     name=pane.name,
                     target=pane.target,
-                    agent_status=pane.codex_heading[1] if pane.agent == "codex" else None,
+                    agent_status=status,
+                    status_updated_at=updated,
+                    status_verified=verified,
+                    updated_at=max(filter(None, (link_time, updated)), default=None),
                 )
             picker.panes = {p.pane: p for p in panes}
             picker.attention = picker.attention_items()

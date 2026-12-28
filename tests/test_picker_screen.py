@@ -254,3 +254,26 @@ def test_local_poller_discards_result_after_hub_edit(monkeypatch, tmp_path):
         time.sleep(0.01)
     assert not poller.apply(picker)
     assert entry["name"] == "old"
+
+
+def test_parked_view_opens_details_and_resumes(monkeypatch):
+    from agops.session_view import PlanInfo
+
+    view = screen(monkeypatch)
+    info = PlanInfo("p", "Parked plan", "parked", frozenset(), {}, frozenset())
+    view.picker.view.plans = {"p": info}
+    view.picker.view.states = {"p": SimpleNamespace(park_reason="Waiting; review later")}
+    seen = []
+    monkeypatch.setattr(
+        picker_screen, "detail_rows", lambda entry, *a, **k: seen.append(entry) or []
+    )
+    resumed = []
+    view.picker.resume = lambda entries: resumed.extend(entries) or True
+    monkeypatch.setattr(view, "refresh", lambda *a: None)
+    view.action("S", lambda fn, *args: fn(*args))
+    assert view.left.key == "plan-p"
+    assert seen[-1]["park_reason"] == "Waiting; review later"
+    view.action("s", lambda fn, *args: fn(*args))
+    assert resumed[0]["plan"] == "p"
+    view.action("S", lambda fn, *args: fn(*args))
+    assert view.left.key == "%1"

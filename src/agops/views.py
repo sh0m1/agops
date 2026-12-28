@@ -212,7 +212,7 @@ def task_detail(task: Mapping[str, Any], plan_state: PlanState | None) -> dict[s
     detail["status"] = task_status(plan_state, task["id"])
     state = _state(plan_state, task["id"])
     if state is not None:
-        if state.owner:
+        if state.owner and detail["status"] == "claimed":
             detail["owner"] = state.owner
         if state.lease_until and detail["status"] == "claimed":
             detail["lease_until"] = state.lease_until

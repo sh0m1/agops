@@ -164,3 +164,65 @@ def test_changed_poll_enriches_actions_in_one_batch(tmp_path, monkeypatch):
     assert calls[0][-1]["task"] == "task"
     data.rows(picker)
     assert len(calls) == 1
+
+
+def test_idle_review_keeps_live_pane_and_blocker_details():
+    info = PlanInfo(
+        "p",
+        "Example",
+        "draft",
+        frozenset(),
+        {},
+        frozenset(),
+        last_activity="2020-01-01T00:00:00Z",
+    )
+    view = SimpleNamespace(
+        plans={"p": info}, states={}, blockers=lambda _: [("t", "Task", "Blocked")]
+    )
+    pane = {"pane": "%1", "plan": "p", "name": "Session", "agent_status": "Action Required"}
+    action = {"pane": "blocker-p", "plan": "p", "kind": "plan"}
+    picker = SimpleNamespace(view=view, entries=[pane], plan_rows=[], action_rows=[action])
+    found = data.rows(picker)
+    assert [row["bucket"] for row in found] == ["Needs you", "Review idle"]
+    assert found[1]["next_action"] == "Blocked: Task"
+
+
+def test_idle_review_excludes_live_claim():
+    info = PlanInfo(
+        "p", "Example", "active", frozenset(), {}, frozenset(), last_activity="2020-01-01T00:00:00Z"
+    )
+    state = SimpleNamespace(tasks={"t": SimpleNamespace(actively_claimed=lambda: True)})
+    view = SimpleNamespace(plans={"p": info}, states={"p": state})
+    row = {"pane": "plan-p", "plan": "p", "kind": "plan"}
+    picker = SimpleNamespace(view=view, entries=[], plan_rows=[row], action_rows=[])
+    assert data.rows(picker)[0]["bucket"] == "Other"
+
+
+def test_park_confirmation_and_partial_failure(monkeypatch):
+    from agops import session_view as sv
+
+    calls = []
+    replies = iter([(0, ["Waiting; review later", "Press enter"]), (0, ["park\tPark plans"])])
+    monkeypatch.setattr(sv, "fzf", lambda lines, options, runner: next(replies))
+
+    def park(plan, reason):
+        calls.append((plan, reason))
+        if plan == "bad":
+            raise ValueError("live claim")
+
+    picker = sv.Picker(SimpleNamespace(park_plan=park))
+    messages = []
+    picker.notify = messages.append
+    assert picker.park([{"plan": "good"}, {"plan": "bad"}])
+    assert calls == [("good", "Waiting; review later"), ("bad", "Waiting; review later")]
+    assert "bad: live claim" in messages[-1]
+
+
+def test_park_guard_blocks_agent_session(monkeypatch):
+    from agops import session_view as sv
+
+    monkeypatch.setenv("AGOPS_AGENT_SESSION", "1")
+    picker = sv.Picker(SimpleNamespace())
+    picker.notify = lambda message: None
+    assert not picker.park([{"plan": "p"}])
+    assert not picker.resume([{"plan": "p"}])

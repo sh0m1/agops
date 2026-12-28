@@ -16,6 +16,7 @@ from queue import Empty, SimpleQueue
 from typing import TypeVar
 
 from . import picker_data
+from . import session_view as sv
 from .pull_requests import Lookup, Result
 from .session_view import (
     ANSI,
@@ -131,6 +132,8 @@ class PickerScreen:
         self.folded_plans: set[str] = set()
         self.group = "status"
         self.attention = False
+        self.parked = False
+        self.unparked_selection = None
         self.saved_view = None
         self.help = False
         self.pins = picker_data.load_pins()
@@ -178,6 +181,20 @@ class PickerScreen:
     ) -> None:
         previous_identity = identity(self.entries.get(self.left.key))
         data = picker_data.rows(self.picker)
+        if self.parked:
+            data = [
+                sv.plan_entry(info)
+                for info in self.picker.view.plans.values()
+                if info.status == "parked"
+            ]
+            for row in data:
+                state = self.picker.view.states.get(row["plan"])
+                row.update(
+                    bucket="Parked",
+                    summary=row["name"],
+                    updated=row["last_activity"],
+                    park_reason=getattr(state, "park_reason", None),
+                )
         self.entries = {row["pane"]: row for row in data}
         self.counts = Counter(row.get("bucket", "Other") for row in data)
         entries = [row for row in data if not self.attention or row.get("bucket") == "Needs you"]
@@ -193,7 +210,9 @@ class PickerScreen:
 
         order = {
             name: index
-            for index, name in enumerate(("Pinned", "Needs you", "Working", "Ready", "Other"))
+            for index, name in enumerate(
+                ("Pinned", "Needs you", "Working", "Ready", "Review idle", "Other")
+            )
         }
         if self.group != "default":
             entries.sort(key=lambda row: (order.get(group_name(row), 4), group_name(row)))
@@ -425,6 +444,15 @@ class PickerScreen:
         if self.help:
             self.help = False
             return False
+        if not self.searching and not self.right_focused and key == "S":
+            if not self.parked:
+                self.unparked_selection = self.left.key
+            self.parked = not self.parked
+            self.attention = False
+            self.left.query = ""
+            self.left.marks.clear()
+            self.reload_rows(None if self.parked else self.unparked_selection)
+            return False
         if not self.searching and not self.right_focused and key == "a":
             if not self.attention:
                 self.saved_view = (
@@ -514,6 +542,12 @@ class PickerScreen:
                 self.picker.notify("A link needs a pane: select a pane row")
             elif dialog(self.picker.relink, entry):
                 self.refresh()
+        elif key == "s":
+            chosen = [self.entries[item] for item in self.left.targets()]
+            action = self.picker.resume if self.parked else self.picker.park
+            if dialog(action, chosen):
+                self.left.marks.clear()
+                self.refresh()
         elif key == "D":
             chosen = [self.entries[item] for item in self.left.targets()]
             if dialog(self.picker.cancel, chosen):
@@ -600,7 +634,7 @@ class PickerScreen:
                 if self.right_focused
                 else (
                     "a filter  ^G group  P pin  Tab mark  r refresh  d docs "
-                    "D cancel  L link  / search"
+                    "s park/resume  S parked  D cancel  L link  / search"
                 )
             )
             if self.help

@@ -97,3 +97,45 @@ def test_run_without_policy_still_works_without_model(
 
     state = load_state(hub.root)
     assert state.plans["shared-plan"].tasks["first"].model is None
+
+
+def test_run_releases_claim_and_preserves_checkpoint(
+    hub_repo: Path, plan_file: Path, tmp_path: Path, monkeypatch
+) -> None:
+    hub = Hub(hub_repo)
+    hub.draft_plan(plan_file, "codex", "draft")
+    hub.approve_plan("shared-plan")
+    worktree = project(tmp_path / "work")
+
+    def run(cmd, *args, check=False, env=None, cwd=None, **kwargs):
+        if cmd[0] == "fake-tool":
+            hub.checkpoint_task("shared-plan", "first", "agent", env["AGOPS_SESSION"],
+                                "Useful progress", ["artifact:example"])
+            return SimpleNamespace(returncode=1)
+        return _REAL_RUN(cmd, *args, check=check, env=env, cwd=cwd, **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    result = cli.run_agent(hub, "fake-tool", [], "agent", "shared-plan", "first", worktree)
+    task = load_state(hub_repo).plans["shared-plan"].tasks["first"]
+    assert result["exit_code"] == 1
+    assert task.status == "ready"
+    assert task.checkpoint.summary == "Useful progress"
+
+
+def test_run_launch_failure_releases_claim(
+    hub_repo: Path, plan_file: Path, tmp_path: Path, monkeypatch
+) -> None:
+    hub = Hub(hub_repo)
+    hub.draft_plan(plan_file, "codex", "draft")
+    hub.approve_plan("shared-plan")
+    worktree = project(tmp_path / "work")
+
+    def run(cmd, *args, **kwargs):
+        if cmd[0] == "fake-tool":
+            raise FileNotFoundError("fake-tool")
+        return _REAL_RUN(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    with pytest.raises(FileNotFoundError):
+        cli.run_agent(hub, "fake-tool", [], "agent", "shared-plan", "first", worktree)
+    assert load_state(hub_repo).plans["shared-plan"].tasks["first"].status == "ready"

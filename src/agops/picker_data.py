@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -67,10 +68,40 @@ def rows(picker: Any) -> list[dict[str, Any]]:
     actions = {entry["plan"] for entry in action_rows}
     source = [*picker.entries, *(e for e in picker.plan_rows if e["plan"] not in actions)]
     source.extend(action_rows)
+    idle = set()
+    states = getattr(picker.view, "states", {})
+    for plan, info in picker.view.plans.items():
+        moment = sv.local_time(info.last_activity) or sv.local_time(info.created)
+        state = states.get(plan)
+        if (
+            info.status in sv.OPEN_STATUSES
+            and moment
+            and moment <= datetime.now(UTC) - timedelta(days=7)
+            and not any(task.actively_claimed() for task in (state.tasks.values() if state else []))
+        ):
+            idle.add(plan)
+    source = [
+        entry for entry in source if entry.get("kind") != "plan" or entry.get("plan") not in idle
+    ]
+    for plan in sorted(idle):
+        entry = sv.plan_entry(picker.view.plans[plan])
+        blockers = list(picker.view.blockers(picker.view.plans[plan]))
+        if blockers:
+            entry["next_action"] = "; ".join(f"{reason}: {title}" for _, title, reason in blockers)
+        source.append(entry)
     for original in source:
+        plan = original.get("plan")
+        if (
+            original.get("kind") == "plan"
+            and plan
+            and getattr(picker.view.plans.get(plan), "status", None) == "parked"
+        ):
+            continue
         entry = dict(original)
         status = entry.get("agent_status")
-        if entry["pane"].startswith(("approval-", "blocker-")) or status == "Action Required":
+        if plan in idle and entry.get("kind") == "plan":
+            bucket = "Review idle"
+        elif entry["pane"].startswith(("approval-", "blocker-")) or status == "Action Required":
             bucket = "Needs you"
         elif status in {"Working", "Thinking", "Starting"}:
             bucket = "Working"

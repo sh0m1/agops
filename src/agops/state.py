@@ -53,6 +53,8 @@ class PlanState:
     plan_id: str
     approved_revision: int | None = None
     completed: bool = False
+    parked: bool = False
+    park_reason: str | None = None
     cancelled: bool = False
     tasks: dict[str, TaskState] = field(default_factory=dict)
     first_event_at: str | None = None
@@ -63,7 +65,10 @@ class PlanState:
 
     @property
     def active(self) -> bool:
-        return self.approved_revision is not None and not self.completed and not self.cancelled
+        return (
+            self.approved_revision is not None
+            and not self.completed and not self.cancelled and not self.parked
+        )
 
 
 class State:
@@ -95,12 +100,22 @@ class State:
             plan.completed = False
             plan.completed_at = None
             return
+        if kind == "plan_parked":
+            plan.parked = True
+            plan.park_reason = payload["reason"]
+            return
+        if kind == "plan_resumed":
+            plan.parked = False
+            plan.park_reason = None
+            return
         if kind == "plan_completed":
             plan.completed = True
             plan.completed_at = occurred_at
             return
         if kind == "plan_cancelled":
             plan.cancelled = True
+            plan.parked = False
+            plan.park_reason = None
             plan.cancelled_at = occurred_at
             plan.superseded_by = payload.get("superseded_by")
             # A cancel with release_claims ends the live claims in the same event.

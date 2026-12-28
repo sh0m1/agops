@@ -1081,6 +1081,8 @@ def _status(state: PlanState) -> str:
         return "completed"
     if state.cancelled:
         return "cancelled"
+    if state.parked:
+        return "parked"
     return "draft"
 
 
@@ -1129,6 +1131,8 @@ def plan_health(
         return "done"
     if plan_state.cancelled:
         return "cancelled"
+    if plan_state.parked:
+        return "parked"
     if not plan_state.approved_revision:
         return "draft"
     if any(task.actively_claimed(now) for task in plan_state.tasks.values()):
@@ -2287,6 +2291,8 @@ class NotesBridge:
                 "superseded by " + _link(successor["title"], note, successor["note_path"])
             )
         lines = ["---", managed, "---", "", f"# {plan['title']}", "", " · ".join(summary), ""]
+        if state.parked and state.park_reason:
+            lines.extend([f"**Parked:** {state.park_reason}", ""])
         goal = str(plan.get("goal") or "").strip()
         if goal:
             paragraphs = _paragraphs(goal)
@@ -2411,7 +2417,7 @@ class NotesBridge:
 
     def _index(self, overviews: list[dict[str, Any]]) -> str:
         groups: dict[str, list[dict[str, Any]]] = {
-            "active": [], "draft": [], "completed": [], "cancelled": []
+            "active": [], "draft": [], "parked": [], "completed": [], "cancelled": []
         }
         for item in overviews:
             groups[item["status"]].append(item)
@@ -2464,6 +2470,11 @@ class NotesBridge:
                 f"{_count(plan['tasks_total'], 'task')}{todo_text(plan)}{last(plan)}"
             )
             lines.extend(details(plan, "Starts with"))
+        lines.extend(["", "## Parked", ""])
+        if not groups["parked"]:
+            lines.append("_None._")
+        for plan in newest_first(groups["parked"]):
+            lines.append(f"- [{plan['title']}]({plan['note_path']})")
         lines.extend(["", "## Completed", ""])
         completed = sorted(
             groups["completed"], key=lambda plan: plan["completed_at"] or "", reverse=True
@@ -2562,6 +2573,10 @@ class NotesBridge:
         lines.extend(needs or ["_Nothing._"])
 
         lines.extend(self._home_work(active + drafts, context, link))
+        parked = [item for item in overviews if item["status"] == "parked"]
+        if parked:
+            lines.extend(["", "## Parked", ""])
+            lines.extend(f"- {link(plan)}" for plan in parked)
         lines.extend(self._home_achieved(overviews, now, context, events))
 
         cutoff = now - timedelta(days=HOME_EVENT_DAYS)
@@ -2899,6 +2914,8 @@ class NotesBridge:
             "plan_approved": f"revision {payload.get('revision')} approved",
             "plan_completed": "completed",
             "plan_cancelled": "cancelled" + _suffix(payload.get("reason")),
+            "plan_parked": "parked" + _suffix(payload.get("reason")),
+            "plan_resumed": "resumed",
             "task_claimed": f"{task}claimed by {event.get('actor') or 'unknown'}",
             "task_checkpoint": f"{task}checkpoint" + _suffix(payload.get("summary")),
             "task_blocked": f"{task}blocked" + _suffix(payload.get("reason")),
@@ -3334,13 +3351,12 @@ class NotesBridge:
         for summary in self.hub.list_plans():
             plan_id = summary["id"]
             plan_state = state.plans.get(plan_id)
-            if plan_state is None:
+            if plan_state is None or not plan_state.active:
                 continue
             for task_id, task in sorted(plan_state.tasks.items()):
                 label = f"- `{plan_id}` / `{task_id}`"
-                if task.status == "claimed":
-                    live = "active" if task.actively_claimed() else "lease expired"
-                    detail = [f"owner {task.owner or 'unknown'}", live]
+                if task.actively_claimed():
+                    detail = [f"owner {task.owner or 'unknown'}", "active"]
                     if task.model:
                         detail.append(f"model {task.model}")
                     if task.tier:

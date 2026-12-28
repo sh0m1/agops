@@ -2201,3 +2201,20 @@ def test_a_mapping_name_other_than_pages_is_not_the_pages_dir_even_for_a_pages_f
     stored = fake_home / ".local" / "share" / "agops" / "pages" / "shared-plan-flow.html"
     assert result["page"] == str(stored) and "vault_path" not in result
     assert any("under the name pages in a mapping" in warning for warning in result["warnings"])
+
+
+def test_parked_plan_has_separate_section_and_reason(
+    hub_repo: Path, plan_file: Path, tmp_path: Path, fake_home: Path
+) -> None:
+    hub = Hub(hub_repo)
+    hub.draft_plan(plan_file, "agent", "draft")
+    hub.approve_plan("shared-plan")
+    target = tmp_path / "vault" / "agops"
+    bridge = _connected(hub, target)
+    hub.park_plan("shared-plan", "Waiting for input")
+    bridge.render_all()
+    index = (target / "Plans.md").read_text()
+    assert "shared-plan.md" in index.split("## Parked", 1)[1].split("## Completed", 1)[0]
+    note = (target / "plans" / "active" / "shared-plan.md").read_text()
+    assert "**Parked:** Waiting for input" in note
+    assert _frontmatter(note)["health"] == "parked"

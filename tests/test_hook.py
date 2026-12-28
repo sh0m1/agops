@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -627,3 +628,76 @@ def test_capture_a_changed_pane_updates_the_record_and_the_same_pane_makes_no_ca
     current = {**old, "tmux": {"socket": "x", "pane": "%9"}}
     kept = run_capture([claim], tmp_path, seed={"claude-s1": current})
     assert not [c for c in _sets(kept) if "@agops_link_session" in c]
+
+
+def test_stop_warns_once_for_live_session_claim_despite_hub_commit(tmp_path: Path) -> None:
+    result = run_hook_script(
+        """
+let state = { dirty: true, attempts: 0, hubHead: 'old', repository: null };
+let claims = ['example-plan/task'];
+const deps = {
+  projects: new Map(), loadState: () => state, saveState: (_, next) => { state = next; },
+  repositoryFingerprint: () => null, hubHead: () => 'new', hubRecordedSince: () => true,
+  sessionClaims: () => claims,
+};
+const input = { session_id: 's', hook_event_name: 'Stop' };
+const first = evaluateHook(input, deps);
+const second = evaluateHook({ ...input, stop_hook_active: true }, deps);
+claims = [];
+evaluateHook(input, deps);
+claims = ['example-plan/task'];
+const again = evaluateHook(input, deps);
+process.stdout.write(JSON.stringify({ first, second, again }));
+""",
+        tmp_path,
+    )
+    assert result["first"]["decision"] == "block"
+    assert "checkpoint and release" in result["first"]["reason"]
+    assert result["second"] == {}
+    assert result["again"]["decision"] == "block"
+
+
+def test_stop_reads_actual_claim_events(tmp_path: Path) -> None:
+    events = tmp_path / ".local" / "share" / "agops" / "repo" / "memory" / "events"
+    events = events / datetime.now(UTC).strftime("%Y/%m/%d")
+    events.mkdir(parents=True)
+    (events / "001.json").write_text(json.dumps({
+        "type": "task_claimed", "plan_id": "example-plan", "task_id": "task",
+        "session": "claim-session", "payload": {"lease_until": "2099-01-01T00:00:00Z"},
+    }))
+    result = run_hook_script(
+        """
+let state = { dirty: false, attempts: 0, repository: null };
+const deps = { projects: new Map(), loadState: () => state,
+  saveState: (_, next) => { state = next; }, repositoryFingerprint: () => null };
+const input = { session_id: 's', hook_event_name: 'Stop' };
+evaluateHook({ ...input, hook_event_name: 'PostToolUse', tool_name: 'mcp__agops__hub_claim_task',
+  tool_response: { content: [{ type: 'text', text: JSON.stringify({ session: 'claim-session' }) }] }
+}, deps);
+process.stdout.write(JSON.stringify(evaluateHook(input, deps)));
+""", tmp_path,
+    )
+    assert result["decision"] == "block"
+    assert "example-plan/task" in result["reason"]
+
+
+def test_stop_tracks_prefixed_cli_claim_session(tmp_path: Path) -> None:
+    result = run_hook_script(
+        """
+let state = { dirty: false, attempts: 0, repository: null };
+let seen = [];
+const deps = { projects: new Map(), loadState: () => state,
+  saveState: (_, next) => { state = next; }, repositoryFingerprint: () => null,
+  sessionClaims: (sessions) => {
+    seen = sessions; return sessions.includes('worker') ? ['p/t'] : [];
+  } };
+const input = { session_id: 'client', hook_event_name: 'PostToolUse', tool_name: 'Bash',
+  tool_input: { command: 'AGOPS_SESSION=worker AGOPS_ACTOR=agent agops task claim p t --cwd .' },
+  tool_response: { stdout: 'claimed' } };
+evaluateHook(input, deps);
+const stop = evaluateHook({ ...input, hook_event_name: 'Stop' }, deps);
+process.stdout.write(JSON.stringify({ seen, stop }));
+""", tmp_path,
+    )
+    assert "worker" in result["seen"]
+    assert result["stop"]["decision"] == "block"

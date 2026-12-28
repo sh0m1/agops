@@ -225,6 +225,13 @@ or open a plan note. The details show checkpoints and evidence.
 | `ctrl-d` / `ctrl-u`, `ctrl-e` / `ctrl-y` | Scroll the preview by half a page or by one line |
 | `esc`, `q` | Back, close |
 
+Park work that should leave the active list: `agops plan park ID --reason "why; next step"`.
+Use `agops plan resume ID` to bring it back. In the session picker, select or mark
+plans and press `s` to park them. Press `S` to browse parked plans, then `s` to
+resume selected plans. The picker groups plans idle for seven days under Review idle.
+Plans with live claims stay out of that group. Workers release outstanding claims
+when they exit; the stop hook reminds you once about unresolved claims.
+
 `D` cancels the plan of the selected row; it does not delete it. A small list asks first, with the
 cursor on `keep`; `esc` or `q` also keeps the plan. The list names the live claims of the plan, and
 the cancel ends them in the same hub event. A cancelled plan leaves the active plans, the brief,

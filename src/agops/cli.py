@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -244,6 +245,13 @@ def build_parser(prog: str = "agops") -> argparse.ArgumentParser:
         help="End live task claims in the same event (default: live claims block the cancel)",
     )
     cancel.add_argument("--yes", action="store_true")
+    park = plan_commands.add_parser("park")
+    park.add_argument("plan_id")
+    park.add_argument("--reason", required=True)
+    park.add_argument("--yes", action="store_true")
+    resume = plan_commands.add_parser("resume")
+    resume.add_argument("plan_id")
+    resume.add_argument("--yes", action="store_true")
     plan_commands.add_parser("list")
     show = plan_commands.add_parser("show")
     show.add_argument("plan_id")
@@ -525,6 +533,13 @@ def dispatch(args: argparse.Namespace) -> Any:
             return hub.cancel_plan(
                 args.plan_id, args.reason, args.superseded_by, args.release_claims
             )
+        if args.plan_command in {"park", "resume"}:
+            if os.environ.get("AGOPS_AGENT_SESSION"):
+                raise ValueError("Plan changes are unavailable inside an agent session")
+            require_human_confirmation(args.plan_id, args.yes, args.plan_command)
+            if args.plan_command == "park":
+                return hub.park_plan(args.plan_id, args.reason)
+            return hub.resume_plan(args.plan_id)
         if args.plan_command == "list":
             return hub.list_plans()
         return show_plan(hub, args)
@@ -849,15 +864,9 @@ def run_agent(
     finally:
         stopped.set()
         thread.join(timeout=1)
-    if plan_id and task_id:
-        hub.checkpoint_task(
-            plan_id,
-            task_id,
-            actor,
-            session,
-            f"Managed {tool} session exited with code {completed.returncode}",
-            [f"process-exit:{completed.returncode}"],
-        )
+        if plan_id and task_id:
+            with contextlib.suppress(ValueError):
+                hub.release_task(plan_id, task_id, actor, session)
     return {"session": session, "exit_code": completed.returncode}
 
 

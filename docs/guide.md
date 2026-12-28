@@ -232,6 +232,16 @@ plan draft ──> draft (rev 1) ──approve──> active ──last task don
 `agops plan list` shows `latest_revision`, `approved_revision` and `pending_revision` (set when
 the latest is newer than the approved one).
 
+### Park and resume plans
+
+Use `agops plan park ID --reason "why; next step"` to park a plan and
+`agops plan resume ID` to restore it. In the picker, mark plans with Tab and
+press `s`; enter a reason and next step, then confirm. Press `S` to browse parked
+plans and `s` to resume selected plans. The Review idle group includes drafts and
+blocked plans with no activity for seven days, unless they have a live claim.
+Live session rows remain visible. Workers release outstanding claims on exit, and
+the stop hook reminds you once when session claims remain unresolved.
+
 ### Maintaining a plan: the revision loop
 
 A plan is never edited in place. Each change is a new revision file; approving it switches

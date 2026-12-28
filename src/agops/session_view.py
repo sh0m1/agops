@@ -684,8 +684,9 @@ class SessionView:
             ]
             for entry in linked_entries:
                 task = plan_state.tasks.get(entry.get("task") or "")
-                entry["task_status"] = task.status if task else None
-                entry["task_owner"] = task.owner if task else None
+                status = task_status(plan_state, entry.get("task")) if task else None
+                entry["task_status"] = status
+                entry["task_owner"] = task.owner if task and status == "claimed" else None
                 task_id = entry.get("task")
                 checkpoints = (
                     (key, task_state.checkpoint)
@@ -1000,6 +1001,8 @@ def detail_rows(
         rows.append((line, DetailItem("note", plan, plan, (*full, "", note_hint))))
         if title:
             rows.append((" " * 9 + paint("sub", title), None))
+        if entry.get("park_reason"):
+            rows.append((label("reason") + entry["park_reason"], None))
         if progress and when:
             rows.extend((" " * 9 + hint(text), None) for text in when)
         if entry.get("task") and not any(
@@ -2262,6 +2265,76 @@ class Picker:
         if self.rows and self.rows[position - 1] is None:  # the group line
             position += 1 if position < len(self.rows) else -1
         return position
+
+    def park(self, entries: list[dict[str, Any]]) -> bool:
+        """Ask for a reason and confirm before parking the selected plans."""
+        if os.environ.get("AGOPS_AGENT_SESSION"):
+            self.notify("Plan parking is unavailable inside an agent session")
+            return False
+        plans = list(dict.fromkeys(e["plan"] for e in entries if e.get("plan")))
+        if not plans:
+            self.notify("No plan selected")
+            return False
+        code, out = fzf(
+            ["Press enter to continue"],
+            [
+                "--print-query",
+                "--disabled",
+                "--prompt",
+                "Reason and next step: ",
+                "--header",
+                "Enter a reason and next step; escape keeps the plans.",
+            ],
+            self.fzf_runner,
+        )
+        reason = out[0].strip() if code == 0 and out else ""
+        if not reason:
+            self.notify("A reason and next step are required")
+            return False
+        code, out = fzf(
+            ["keep\tKeep plans", "park\tPark plans"],
+            [
+                "--delimiter",
+                "\t",
+                "--with-nth",
+                "2..",
+                "--layout",
+                "reverse",
+                "--header",
+                "Park " + ", ".join(plans) + "?\n" + reason,
+                "--bind",
+                "load:pos(1)",
+            ],
+            self.fzf_runner,
+        )
+        if code != 0 or not out or out[0].split("\t", 1)[0] != "park":
+            self.notify("Kept the plans")
+            return False
+        return self._change_parked(plans, reason)
+
+    def resume(self, entries: list[dict[str, Any]]) -> bool:
+        if os.environ.get("AGOPS_AGENT_SESSION"):
+            self.notify("Plan resume is unavailable inside an agent session")
+            return False
+        plans = list(dict.fromkeys(e["plan"] for e in entries if e.get("plan")))
+        return self._change_parked(plans, None)
+
+    def _change_parked(self, plans: list[str], reason: str | None) -> bool:
+        done = 0
+        failed = []
+        for plan in plans:
+            try:
+                if reason is None:
+                    self.hub.resume_plan(plan)
+                else:
+                    self.hub.park_plan(plan, reason)
+            except ValueError as exc:
+                failed.append(f"{plan}: {exc}")
+            else:
+                done += 1
+        message = f"{'Resumed' if reason is None else 'Parked'} {done} plan(s)"
+        self.notify(message + "".join(f"; failed: {item}" for item in failed))
+        return bool(done)
 
     def cancel(self, entries: list[dict[str, Any]]) -> bool:
         """Ask once, then cancel the plans of the rows; return True when one was cancelled.

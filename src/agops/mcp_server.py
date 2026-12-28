@@ -49,7 +49,7 @@ def hub_search_knowledge(
 
 @mcp.tool()
 def hub_list_plans() -> list[dict]:
-    """List draft, active, completed, and cancelled plans."""
+    """List draft, active, parked, completed, and cancelled plans."""
     return hub().list_plans()
 
 

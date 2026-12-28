@@ -140,6 +140,42 @@ function hubRecordedSince(mark) {
   return head !== mark;
 }
 
+// Replay task events to find live claims owned by this session, independent of hub commits.
+function sessionClaims(session) {
+  const root = path.join(HUB_ROOT, 'memory', 'events');
+  const files = [];
+  const now = Date.now();
+  for (const date of new Set([new Date(now), new Date(now - 3600000)].map(
+    (value) => value.toISOString().slice(0, 10).replaceAll('-', path.sep),
+   ))) {
+    const dir = path.join(root, date);
+    try {
+      for (const name of readdirSync(dir)) if (name.endsWith('.json')) files.push(path.join(dir, name));
+    } catch { /* No events for this day. */ }
+  }
+  const claims = new Map();
+  for (const file of files.sort()) {
+    let event;
+    try { event = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    const plan = event.plan_id;
+    const task = event.task_id;
+    if (!plan) continue;
+    if (event.type === 'plan_cancelled' || event.type === 'plan_completed') {
+      for (const [key, claim] of claims) if (claim.plan === plan) claims.delete(key);
+      continue;
+    }
+    if (!task) continue;
+    const key = `${plan}/${task}`;
+    if (['task_claimed', 'task_heartbeat', 'task_checkpoint'].includes(event.type)) {
+      claims.set(key, { plan, session: event.session, lease: event.payload?.lease_until });
+    } else if (['task_released', 'task_blocked', 'task_completed'].includes(event.type)) {
+      claims.delete(key);
+    }
+  }
+  return [...claims].filter(([, claim]) => session.includes(claim.session) && Date.parse(claim.lease) > Date.now())
+    .map(([key]) => key).sort();
+}
+
 function absoluteToolPaths(input, cwd) {
   const candidates = [input?.file_path, input?.path, input?.notebook_path]
     .filter((value) => typeof value === 'string')
@@ -481,6 +517,19 @@ function responseText(response) {
   }
 }
 
+function responseSession(value) {
+  if (typeof value === 'string') {
+    try { return responseSession(JSON.parse(value)); } catch { return null; }
+  }
+  if (!value || typeof value !== 'object') return null;
+  if (typeof value.session === 'string') return value.session;
+  for (const child of Object.values(value)) {
+    const found = responseSession(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 function tmuxRun(args) {
   try {
     return execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }).trim();
@@ -749,6 +798,20 @@ export function evaluateHook(input, dependencies = {}) {
 
   if (event === 'PostToolUse') {
     const tool = input.tool_name || '';
+    const response = responseText(input.tool_response);
+    if (!FAILED_RESPONSE.test(response)) {
+      let claimSession = null;
+      if (/(?:^|__)hub_claim_task$/.test(tool)) {
+        claimSession = responseSession(input.tool_response);
+      } else {
+        const command = input.tool_input?.command || '';
+        if (/\bagops\b[^\n|;&]*\btask\s+claim\b/.test(command)) {
+          claimSession = /\bAGOPS_SESSION=(?:[\"']?)([\w.-]+)/.exec(command)?.[1]
+            || /--session\s+([\w.-]+)/.exec(command)?.[1];
+        }
+      }
+      if (claimSession) state.claimSessions = [...new Set([...(state.claimSessions || []), claimSession])];
+    }
     const paths = absoluteToolPaths(input.tool_input, cwd);
     const editTool = /^(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch)$/.test(tool);
     let watchedEdit = false;
@@ -766,6 +829,22 @@ export function evaluateHook(input, dependencies = {}) {
   }
 
   if (event !== 'Stop') return {};
+  const claims = (dependencies.sessionClaims || sessionClaims)([...(state.claimSessions || []), process.env.AGOPS_SESSION || sessionId]);
+  const claimKey = claims.join(',');
+  if (!claimKey) delete state.warnedClaims;
+  if (claimKey && state.warnedClaims === claimKey && input.stop_hook_active) {
+    checkpoint(state, cwd);
+    putState(sessionId, state);
+    return {};
+  }
+  if (claimKey && state.warnedClaims !== claimKey) {
+    state.warnedClaims = claimKey;
+    putState(sessionId, state);
+    return {
+      decision: 'block',
+      reason: `Unresolved claims: ${claims.join(', ')}. Before handoff, complete with evidence, block with a reason, or checkpoint and release.`,
+    };
+  }
   const current = fingerprint(cwd);
   if (current && state.repository && current.digest !== state.repository.digest) state.dirty = true;
   if (!state.dirty) {

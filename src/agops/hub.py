@@ -35,6 +35,7 @@ from .security import SECRET_PATTERNS, validate_content
 from .sessions import record_session, resolve_model, state_root
 from .state import PlanState, State, load_plan, load_state, load_yaml, validate_plan
 from .todos import plain_text
+from .views import task_status
 
 Mutation = Callable[[State], tuple[dict[str, Any], str]]
 TODO_BRIEF_LIMIT = 10
@@ -350,12 +351,47 @@ class Hub:
     def approve_plan(self, plan_id: str, revision: int | None = None) -> dict[str, Any]:
         plan_id = slug(plan_id)
 
-        def operation(_: State) -> tuple[dict[str, Any], str]:
+        def operation(state: State) -> tuple[dict[str, Any], str]:
+            if state.plan(plan_id).parked:
+                raise ValueError(f"Plan is parked: {plan_id}")
             plan = load_plan(self.root, plan_id, revision)
             active_revision = int(plan["revision"])
             event = self._base_event("plan_approved", "human", "interactive")
             event.update({"plan_id": plan_id, "payload": {"revision": active_revision}})
             return event, f"hub: approve {plan_id} revision {active_revision}"
+
+        return self._mutate(operation)
+
+    def park_plan(self, plan_id: str, reason: str) -> dict[str, Any]:
+        plan_id = slug(plan_id)
+        validate_content(reason, "reason.md")
+        if not reason.strip():
+            raise ValueError("A parking reason is required")
+
+        def operation(state: State) -> tuple[dict[str, Any], str]:
+            load_plan(self.root, plan_id)
+            plan = state.plan(plan_id)
+            if plan.completed or plan.cancelled or plan.parked:
+                raise ValueError(f"Plan cannot be parked: {plan_id}")
+            if any(task.actively_claimed() for task in plan.tasks.values()):
+                raise ValueError("Release active task claims before parking the plan")
+            event = self._base_event("plan_parked", "human", "interactive")
+            event.update({"plan_id": plan_id, "payload": {"reason": reason}})
+            return event, f"hub: park plan {plan_id}"
+
+        return self._mutate(operation)
+
+    def resume_plan(self, plan_id: str) -> dict[str, Any]:
+        plan_id = slug(plan_id)
+
+        def operation(state: State) -> tuple[dict[str, Any], str]:
+            load_plan(self.root, plan_id)
+            plan = state.plan(plan_id)
+            if not plan.parked or plan.completed or plan.cancelled:
+                raise ValueError(f"Plan is not parked: {plan_id}")
+            event = self._base_event("plan_resumed", "human", "interactive")
+            event.update({"plan_id": plan_id, "payload": {}})
+            return event, f"hub: resume plan {plan_id}"
 
         return self._mutate(operation)
 
@@ -421,6 +457,8 @@ class Hub:
                 status = "completed"
             elif plan_state.cancelled:
                 status = "cancelled"
+            elif plan_state.parked:
+                status = "parked"
             output.append(
                 {
                     "id": path.name,
@@ -434,6 +472,7 @@ class Hub:
                         else None
                     ),
                     "status": status,
+                    "park_reason": plan_state.park_reason,
                 }
             )
         return output
@@ -852,8 +891,7 @@ class Hub:
                 continue
             counts: dict[str, int] = {}
             for task in relevant:
-                task_state = plan_state.tasks.get(task["id"])
-                status = task_state.status if task_state else "ready"
+                status = task_status(plan_state, task["id"])
                 counts[status] = counts.get(status, 0) + 1
             detail = ", ".join(f"{count} {status}" for status, count in sorted(counts.items()))
             header = f"- {summary['id']}: {summary['title']} ({detail})"
@@ -865,7 +903,7 @@ class Hub:
             hidden: dict[str, int] = {}
             for task in relevant:
                 task_state = plan_state.tasks.get(task["id"])
-                status = task_state.status if task_state else "ready"
+                status = task_status(plan_state, task["id"])
                 if status == "completed":
                     continue
                 if filtering and policy is not None:
@@ -873,7 +911,10 @@ class Hub:
                     if task_tier != session_tier:
                         hidden[task_tier] = hidden.get(task_tier, 0) + 1
                         continue
-                owner = f" ({task_state.owner})" if task_state and task_state.owner else ""
+                owner = (
+                    f" ({task_state.owner})"
+                    if status == "claimed" and task_state and task_state.owner else ""
+                )
                 text = f"  - {task['id']}: {status}{owner} — {task['title']}"
                 if status in {"claimed", "blocked"} and task_state and task_state.summary:
                     text += f"\n    Latest: {_clip(task_state.summary, LATEST_CHARS)}"
@@ -991,7 +1032,7 @@ class Hub:
         open_plans: dict[str, int] = {}
         for summary in self.list_plans():
             plan_state = state.plans.get(summary["id"])
-            if plan_state and (plan_state.completed or plan_state.cancelled):
+            if plan_state and (plan_state.completed or plan_state.cancelled or plan_state.parked):
                 continue
             plan = load_plan(self.root, summary["id"])
             here = bool({project_id, remote} - {None} & set(plan_project_ids(plan)))

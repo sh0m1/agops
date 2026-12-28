@@ -8,12 +8,16 @@ import json
 import os
 import re
 import tempfile
+import textwrap
+from collections import Counter
 from datetime import date, datetime, timedelta
+from html.parser import HTMLParser
+from pathlib import Path
 from typing import Any
 
 from . import session_view as sv
 from . import sessions
-from .picker_screen import PaneList, ScreenRow, draw_rows, styled_lines, write_line, write_runs
+from .picker_screen import PaneList, ScreenRow, styled_lines, tint, write_line, write_runs
 
 
 def clean(value: Any) -> str:
@@ -25,6 +29,75 @@ def short_date(value: str) -> str:
         return datetime.strptime(value, "%Y-%m-%d").strftime("%d %b").lstrip("0")
     except ValueError:
         return value
+
+
+def wrap_preview(line: str, width: int) -> list[str]:
+    """Wrap visible text at words while carrying the first ANSI style to each line."""
+    match = sv.ANSI.search(line)
+    style = match.group() if match else ""
+    plain = sv.ANSI.sub("", line)
+    return [
+        style + part + ("\x1b[0m" if style else "")
+        for part in (
+            textwrap.wrap(
+                plain, width=max(1, width), replace_whitespace=False, drop_whitespace=True
+            )
+            or [""]
+        )
+    ]
+
+
+class VisibleHTML(HTMLParser):
+    """Extract a small, safe text excerpt from a local page."""
+
+    ignored = {"script", "style", "svg", "head", "nav", "footer", "noscript", "template"}
+    blocks = {"h1", "h2", "h3", "h4", "p", "li", "blockquote"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.skip = 0
+        self.block = 0
+        self.parts: list[str] = []
+        self.lines: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self.ignored:
+            self.skip += 1
+        elif not self.skip and tag in self.blocks:
+            self.block += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self.ignored and self.skip:
+            self.skip -= 1
+        elif not self.skip and tag in self.blocks and self.block:
+            self.block -= 1
+            if not self.block:
+                line = clean("".join(self.parts))
+                if line:
+                    self.lines.append(line)
+                self.parts = []
+
+    def handle_data(self, data: str) -> None:
+        if not self.skip and self.block:
+            self.parts.append(data)
+
+
+def page_excerpt(doc: dict[str, Any]) -> list[str]:
+    path = doc.get("path")
+    if doc.get("kind") != "page" or not path or Path(path).suffix.lower() not in {".html", ".htm"}:
+        return []
+    try:
+        local = Path(path)
+        if local.is_symlink() or not local.is_file():
+            return []
+        with local.open("rb") as stream:
+            data = stream.read(131072).decode("utf-8", errors="replace")
+        parser = VisibleHTML()
+        parser.feed(data)
+    except (OSError, ValueError):
+        return []
+    title = clean(doc.get("title")).casefold()
+    return [line for line in parser.lines if line.casefold() != title][:12]
 
 
 def doc_key(doc: dict[str, Any]) -> str:
@@ -79,7 +152,9 @@ class DocsScreen:
         raw = self.picker._docs
         groups: dict[tuple, list[dict[str, Any]]] = {}
         for doc in raw:
-            groups.setdefault((doc.get("plan"), doc.get("task"), doc.get("title")), []).append(doc)
+            groups.setdefault(
+                (doc.get("plan"), doc.get("task"), clean(doc.get("title")).casefold()), []
+            ).append(doc)
         self.docs = {}
         for group in groups.values():
             pages = [d for d in group if d.get("kind") == "page"]
@@ -147,6 +222,7 @@ class DocsScreen:
                 group = day[:7] if len(day) >= 7 else "Unknown date"
             buckets.setdefault(group, []).append(doc)
         self.buckets = buckets
+        title_counts = Counter(clean(doc.get("title")).casefold() for doc in docs)
         rows = []
         names = [name for name in ("Favorites", "Last 7 days") if name in buckets]
         names += sorted((name for name in buckets if name not in names), reverse=True)
@@ -168,9 +244,13 @@ class DocsScreen:
             if not month or name in self.expanded or self.left.query:
                 for doc in buckets[name]:
                     title = clean(doc.get("title")) or "Untitled"
-                    star = "★ " if doc_key(doc) in self.favorites else ""
+                    suffix = (
+                        f" · {doc.get('task') or doc.get('plan') or ''}"
+                        if title_counts[title.casefold()] > 1
+                        else ""
+                    )
                     rows.append(
-                        ScreenRow(doc_key(doc), f"{star}{title}", short_date(doc.get("date") or ""))
+                        ScreenRow(doc_key(doc), title + suffix, short_date(doc.get("date") or ""))
                     )
         self.match_count = len(docs)
         self.left.rows = rows
@@ -287,24 +367,89 @@ class DocsScreen:
                 label = datetime.strptime(month, "%Y-%m").strftime("%B %Y")
             except ValueError:
                 label = month
-            titles = "\n".join("  " + clean(doc.get("title")) for doc in docs[:5])
-            return f"{label} · {len(docs)} documents\nEnter: expand or collapse\n\n{titles}"
+            days: dict[str, list[str]] = {}
+            for doc in docs:
+                days.setdefault(doc.get("date") or "", []).append(clean(doc.get("title")))
+            lines = [tint("heading", label), f"{len(docs)} documents  ·  Enter: expand or collapse"]
+            for day, titles in days.items():
+                lines += ["", tint("muted", f"{short_date(day)}  ·  {len(titles)}")]
+                lines += ["  " + title for title in titles[:2]]
+                if len(titles) > 2:
+                    lines.append(tint("muted", f"  +{len(titles) - 2} more"))
+            return "\n".join(lines)
         doc = self.docs.get(key)
         if not doc:
             return ""
         title = clean(doc.get("title")) or "Untitled"
         target = doc.get("url") if doc.get("kind") == "artifact" else doc.get("path")
-        links = ["Enter: " + clean(target)]
         artifact = doc.get("paired") or (doc if doc.get("kind") == "artifact" else None)
+        kind = (
+            "Page + link" if doc.get("paired") else "Page" if doc.get("kind") == "page" else "Link"
+        )
+        lines = [
+            tint("heading", title),
+            tint("muted", kind)
+            + "  "
+            + tint("key", "Enter")
+            + " open  "
+            + (tint("key", "A") + " artifact" if artifact and artifact is not doc else ""),
+        ]
+        excerpt = page_excerpt(doc)
+        if excerpt:
+            lines += [""] + excerpt
+        lines += ["", tint("muted", "Enter: ") + clean(target)]
         if artifact and artifact is not doc:
-            links.append("A: " + clean(artifact.get("url")))
+            lines.append(tint("muted", "A: ") + clean(artifact.get("url")))
         metadata = sv.doc_preview(dict(doc, path=None, url=None), [], color=False)
+        lines += ["", metadata]
         related = [d for k, d in self.docs.items() if k != key and d.get("plan") == doc.get("plan")]
         if related:
-            metadata += "\nOther docs\n" + "\n".join(
+            lines += [tint("heading", "Other docs")] + [
                 "  " + clean(d.get("title")) for d in related[:5]
-            )
-        return title + "\n" + "\n".join(links) + "\n\n" + metadata
+            ]
+        return "\n".join(lines)
+
+    def draw_list(
+        self, window: Any, width: int, colors: dict[str, int], selected: dict[str, int]
+    ) -> None:
+        rows = self.left.viewport(self.height, follow=True)
+        last_date = None
+        for index, row in enumerate(rows, self.left.top):
+            y = 2 + index - self.left.top
+            active = index == self.left.cursor and row.key is not None
+            palette = selected if active else colors
+            if active:
+                window.addstr(y, 0, " " * width, selected.get("", curses.A_REVERSE))
+            doc = self.docs.get(row.key)
+            if doc:
+                mark = "◆" if row.key in self.left.marks else "›" if active else " "
+                star = "★" if row.key in self.favorites else " "
+                kind = "+" if doc.get("paired") else "·" if doc.get("kind") == "page" else "↗"
+                day = row.age if row.age != last_date or active else ""
+                last_date = row.age
+                prefix = f"{mark}{star} {day:>6} {kind} "
+                available = max(0, width - len(prefix))
+                title = (
+                    row.text
+                    if len(row.text) <= available
+                    else row.text[: max(0, available - 1)] + "…"
+                )
+                text = tint("yellow", mark + star) + tint("muted", prefix[2:9])
+                text += tint("kind", prefix[9:]) + title
+                write_line(window, y, 0, width, text, colors=palette)
+            else:
+                last_date = None
+                heading = row.text
+                rule = " " + "─" * max(0, width - len(heading) - 1)
+                write_line(
+                    window,
+                    y,
+                    0,
+                    width,
+                    tint("heading", heading) + tint("muted", rule),
+                    curses.A_BOLD,
+                    palette,
+                )
 
     def draw(
         self, window: Any, colors: dict[str, int], selected: dict[str, int], status: str
@@ -315,43 +460,32 @@ class DocsScreen:
         if height < 9 or width < 24:
             write_line(window, 0, 0, width - 1, "Resize the popup or press q", accent)
             return
-        split = width * 52 // 100
+        split = min(104, width * 52 // 100)
         right_x = split + 2
         right_width = width - right_x - 1
         self.height = height - 4
         window.vline(1, split, curses.ACS_VLINE, height - 3)
-        cancelled = "on" if self.picker.show_cancelled else "off"
-        write_line(
-            window,
-            0,
-            0,
-            width - 1,
-            f"Documents{' · Hidden' if self.hidden else ''} · {self.match_count} · "
-            f"{len(self.left.marks)} marked · cancelled {cancelled}",
-            accent,
-        )
-        write_line(window, 1, 0, split, "Documents", accent)
-        write_line(window, 1, right_x, right_width, "Preview", accent)
-        draw_rows(
-            window,
-            self.left,
-            2,
-            0,
-            split - 1,
-            self.height,
-            colors,
-            selected,
-            follow=True,
-            focused=True,
-        )
+        flags = []
+        if self.hidden:
+            flags.append("hidden")
+        if self.left.marks:
+            flags.append(f"{len(self.left.marks)} marked")
+        if self.picker.show_cancelled:
+            flags.append("cancelled")
+        header = f"Documents  {self.match_count}"
+        if flags:
+            header += "  ·  " + " · ".join(flags)
+        write_line(window, 0, 0, split, header, accent)
+        write_line(window, 0, right_x, right_width, "Preview", accent)
+        self.draw_list(window, split - 1, colors, selected)
         if not self.left.visible:
             write_line(window, 2, 0, split - 1, "No matching docs", accent)
         preview = self.preview()
         if preview:
             lines = [
-                part
+                styled_lines(part, right_width, colors)[0]
                 for line in preview.splitlines()
-                for part in styled_lines(line, right_width, colors, wrap=True)
+                for part in wrap_preview(line, right_width)
             ]
             self.preview_top = min(max(0, self.preview_top), max(0, len(lines) - self.height))
             for y, line in enumerate(lines[self.preview_top : self.preview_top + self.height], 2):
@@ -367,6 +501,20 @@ class DocsScreen:
             height - 1,
             0,
             width - 1,
-            "? Shortcuts  j/k move  enter open  P favorite  x hide  X hidden  / search",
+            tint("key", "? ")
+            + "Shortcuts  "
+            + tint("key", "j/k ")
+            + "move  "
+            + tint("key", "Enter ")
+            + "open  "
+            + tint("key", "/ ")
+            + "search  "
+            + tint("key", "P ")
+            + "favorite  "
+            + tint("key", "Tab ")
+            + "mark  "
+            + tint("key", "x ")
+            + "hide",
             accent,
+            colors,
         )

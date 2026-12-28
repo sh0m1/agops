@@ -138,8 +138,8 @@ def test_bulk_hide_restore_and_preview(monkeypatch, tmp_path):
     view, _, _ = screen(monkeypatch, tmp_path)
     view.picker._docs[0]["vault_path"] = "/tmp/vault/report.html"
     view.reload()
-    assert "Enter: /tmp/report.html" in view.preview()
-    assert "A: https://example.com/artifact/123" in view.preview()
+    assert "/tmp/report.html" in view.preview()
+    assert "https://example.com/artifact/123" in view.preview()
     assert "/tmp/vault/report.html" in view.preview()
     assert "Old" in view.preview()
     assert view.left.visible[1].age == picker_docs.short_date(date.today().isoformat())
@@ -156,3 +156,102 @@ def test_bulk_hide_restore_and_preview(monkeypatch, tmp_path):
     view.action("x")
     assert not view.hidden_keys
     assert not view.left.marks
+
+
+def test_local_html_excerpt_ignores_scripts_and_repeated_title(monkeypatch, tmp_path):
+    view, _, _ = screen(monkeypatch, tmp_path)
+    path = tmp_path / "report.html"
+    path.write_text(
+        "<html><head><title>Hidden</title></head><body><h1>Report</h1>"
+        "<p>Useful <b>content</b>.</p><script>SECRET</script>"
+        "<style>bad</style><svg><text>bad</text></svg></body></html>"
+    )
+    view.picker._docs[0]["path"] = str(path)
+    view.reload()
+    preview = view.preview()
+    assert "Useful content." in preview
+    assert "SECRET" not in preview and "Hidden" not in preview
+    assert preview.count("Report") == 1
+    path.unlink()
+    assert "Useful content" not in view.preview()
+
+
+def test_pair_case_insensitive_and_disambiguates_plans(monkeypatch, tmp_path):
+    view, _, _ = screen(monkeypatch, tmp_path)
+    view.picker._docs[1]["title"] = "report"
+    view.picker._docs.append(
+        dict(view.picker._docs[0], plan="another", task="other", path="/tmp/other.html")
+    )
+    view.reload()
+    assert len(view.docs) == 3
+    texts = [row.text for row in view.left.visible]
+    assert "Report · task" in texts
+    assert "Report · other" in texts
+
+
+def test_month_highlights_grouped_by_day(monkeypatch, tmp_path):
+    view, _, _ = screen(monkeypatch, tmp_path)
+    old = view.picker._docs[-1]
+    view.picker._docs.extend(
+        [dict(old, title=f"More {i}", path=f"/tmp/{i}.html") for i in range(3)]
+    )
+    view.reload()
+    view.action("j")
+    preview = view.preview()
+    assert "4 documents" in preview
+    assert "+2 more" in preview
+    assert "1 Jan" in preview
+
+
+def test_wrapping_preserves_words_and_styles():
+    wrapped = picker_docs.wrap_preview(picker_docs.tint("heading", "Several short words here"), 13)
+    assert [picker_docs.sv.ANSI.sub("", line) for line in wrapped] == [
+        "Several short",
+        "words here",
+    ]
+    assert all(line.startswith("\x1b[") for line in wrapped)
+
+
+def test_page_excerpt_rejects_symlink(monkeypatch, tmp_path):
+    view, _, _ = screen(monkeypatch, tmp_path)
+    original = tmp_path / "original.html"
+    original.write_text("<p>Do not read</p>")
+    link = tmp_path / "link.html"
+    link.symlink_to(original)
+    assert picker_docs.page_excerpt(dict(view.picker._docs[0], path=str(link))) == []
+
+
+def test_list_date_once_per_run_and_selected_row(monkeypatch, tmp_path):
+    view, _, _ = screen(monkeypatch, tmp_path)
+    first = view.picker._docs[0]
+    view.picker._docs.extend(
+        [
+            dict(first, title="Another", path="/tmp/another.html"),
+            dict(first, title="Third", path="/tmp/third.html"),
+        ]
+    )
+    view.reload()
+    written = []
+    monkeypatch.setattr(
+        picker_docs,
+        "write_line",
+        lambda window, y, x, width, text, *a, **k: written.append(
+            (y, picker_docs.sv.ANSI.sub("", text))
+        ),
+    )
+    window = SimpleNamespace(addstr=lambda *args: None)
+    view.height = 10
+    view.draw_list(window, 40, {}, {})
+    day = picker_docs.short_date(date.today().isoformat())
+    doc_rows = [
+        text for _, text in written if any(t in text for t in ("Report", "Another", "Third"))
+    ]
+    assert sum(day in row for row in doc_rows) == 1
+    view.action("j")
+    written.clear()
+    view.draw_list(window, 40, {}, {})
+    doc_rows = [
+        text for _, text in written if any(t in text for t in ("Report", "Another", "Third"))
+    ]
+    assert sum(day in row for row in doc_rows) == 2
+    assert any("›" in row for row in doc_rows)

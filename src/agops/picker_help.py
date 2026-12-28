@@ -35,6 +35,7 @@ SECTIONS = {
         ("Enter / o", "Open selected or marked items."),
         ("y", "Copy selected or marked items."),
         ("t", "Fold tasks."),
+        ("T", "Show or hide completed tasks."),
         ("[ / ]", "Jump between sections."),
         ("p", "Jump to pull requests."),
         ("Ctrl-D/U", "Move half a page."),
@@ -46,6 +47,7 @@ SECTIONS = {
         ("? / F1", "Open shortcuts; F1 also works while searching."),
     ],
     "Documents": [
+        ("1 / 2 / 3 / 4", "Show Agops, Confluence, GitHub, or all documents."),
         ("j/k, arrows", "Move between rows."),
         ("g/G", "Jump to first or last row."),
         ("Enter / l / o", "Open the local page first, or Artifact; Enter folds months."),

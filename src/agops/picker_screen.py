@@ -130,6 +130,7 @@ class PickerScreen:
         self.lookup = lookup
         self.pr_result: Result | None = None
         self.folded_plans: set[str] = set()
+        self.expanded_done: set[str] = set()
         self.group = "status"
         self.attention = False
         self.parked = False
@@ -319,6 +320,7 @@ class PickerScreen:
                 pr_mentions=refs,
                 pr_result=self.pr_result,
                 tasks_folded=entry.get("plan") in self.folded_plans,
+                done_expanded=entry.get("plan") in self.expanded_done,
             )
             for text, item in rows:
                 key = None
@@ -415,6 +417,11 @@ class PickerScreen:
         elif key == "\x1b" and pane.query:
             pane.query = ""
             self.filter_rows(pane, previous)
+        elif self.right_focused and key == "T":
+            entry = self.entries.get(self.left.key) or {}
+            if plan := entry.get("plan"):
+                self.expanded_done.symmetric_difference_update([plan])
+                self.load_details(keep=True, new_selection=False)
         elif self.right_focused and key == "t":
             self.toggle_tasks()
         elif self.right_focused and key in ("[", "]", "p"):
@@ -447,8 +454,10 @@ class PickerScreen:
         if key == curses.KEY_F1 or (key == "?" and not searching):
             from .picker_help import HelpScreen
 
-            section = "Documents" if self.docs_screen else (
-                "Details" if self.right_focused else "Parked" if self.parked else "Sessions"
+            section = (
+                "Documents"
+                if self.docs_screen
+                else ("Details" if self.right_focused else "Parked" if self.parked else "Sessions")
             )
             self.help = HelpScreen(section)
             return False
@@ -605,13 +614,17 @@ class PickerScreen:
         self.height = max(1, selected_y - 4)
         window.vline(1, split, curses.ACS_VLINE, body_bottom - 1)
         labels = [f"{'[All]' if not self.attention else 'All'} {sum(self.counts.values())}"]
-        groups = (("Parked", "muted"),) if self.parked else (
-            ("Needs you", "yellow"),
-            ("Working", "task"),
-            ("Idle", "blue"),
-            ("Plans", "muted"),
-            ("Review idle", "muted"),
-            ("Other", "muted"),
+        groups = (
+            (("Parked", "muted"),)
+            if self.parked
+            else (
+                ("Needs you", "yellow"),
+                ("Working", "task"),
+                ("Idle", "blue"),
+                ("Plans", "muted"),
+                ("Review idle", "muted"),
+                ("Other", "muted"),
+            )
         )
         for name, color in groups:
             if name in {"Other", "Review idle"} and not self.counts[name]:
@@ -927,6 +940,12 @@ def run_screen(picker: Picker) -> int:
                 screen.reload_rows(screen.left.key, idle=True)
                 redraw = True
             redraw = screen.poll_prs() or redraw
+            if (
+                screen.docs_screen
+                and hasattr(screen.docs_screen, "poll")
+                and screen.docs_screen.poll()
+            ):
+                redraw = True
             if picker.status:
                 status, picker.status = picker.status, None
             if redraw:

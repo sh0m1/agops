@@ -283,9 +283,12 @@ def test_a_codex_pane_with_no_session_id_still_shows() -> None:
     assert (pane.agent, pane.session) == ("codex", None)
     assert agent_panes([pane]) == [pane]
     assert match_record(pane, [new_link("codex", CODEX)]) is None
-    assert "no session id" in pane_heading(
-        {"agent": "codex", "target": "0:4.1", "pane": "%7", "name": "title", "session": None}
-    )[1]
+    assert (
+        "no session id"
+        in pane_heading(
+            {"agent": "codex", "target": "0:4.1", "pane": "%7", "name": "title", "session": None}
+        )[1]
+    )
     with pytest.raises(ValueError, match="no session id"):
         link_session(None, None, pane=pane)  # type: ignore[arg-type]
 
@@ -1133,9 +1136,15 @@ def test_persistent_picker_switches_focus_and_reuses_link_and_search_actions(
         ref = pull_requests.PullRef("example/repo", "42")
         lookup = pull_requests.Lookup()
         screen.lookup = lookup
-        lookup.updates.put(pull_requests.Result({
-            ref: pull_requests.PullInfo(ref, "Tidy picker", "draft"),
-        }, ref, done=True))
+        lookup.updates.put(
+            pull_requests.Result(
+                {
+                    ref: pull_requests.PullInfo(ref, "Tidy picker", "draft"),
+                },
+                ref,
+                done=True,
+            )
+        )
         assert screen.poll_prs()
         assert screen.right.key == selected
         assert any("Tidy picker" in row.text for row in screen.right.visible)
@@ -1239,9 +1248,15 @@ def test_right_pane_pages_and_jumps_between_visible_sections(
         screen.action("t", dialog)
         lookup = pull_requests.Lookup()
         screen.lookup = lookup
-        lookup.updates.put(pull_requests.Result({
-            branch: pull_requests.PullInfo(branch, "Branch PR", "draft"),
-        }, branch, done=True))
+        lookup.updates.put(
+            pull_requests.Result(
+                {
+                    branch: pull_requests.PullInfo(branch, "Branch PR", "draft"),
+                },
+                branch,
+                done=True,
+            )
+        )
         assert screen.poll_prs()
         assert screen.right.key == last
         assert "shared-plan" in screen.folded_plans
@@ -1249,7 +1264,8 @@ def test_right_pane_pages_and_jumps_between_visible_sections(
         assert screen.items[screen.right.key].target == branch.url
 
         filtered = [
-            f"{index}\tx" for index, row in enumerate(screen.right.rows)
+            f"{index}\tx"
+            for index, row in enumerate(screen.right.rows)
             if row.key and screen.items[row.key].section in {"pulls", "artifacts"}
         ]
         fzf.answers.append((0, "\n".join(filtered)))
@@ -1335,8 +1351,12 @@ def test_plan_jira_extracts_goal_criteria_and_task_text(
     view = SessionView(hub, runner=FakeTmux())
     _, codex = view.enrich(view.entries())
     assert [item["key"] for item in codex["jira"]] == [
-        "PLATFORM-7", "PLATFORM-11", "PLATFORM-12", "PLATFORM-13",
-        "PLATFORM-14", "PLATFORM-15",
+        "PLATFORM-7",
+        "PLATFORM-11",
+        "PLATFORM-12",
+        "PLATFORM-13",
+        "PLATFORM-14",
+        "PLATFORM-15",
     ]
 
 
@@ -1624,13 +1644,13 @@ def test_plan_entry_details_have_tasks_and_no_cwd_row() -> None:
     assert render(entry).splitlines() == [
         "Plan A", "plan · active · 1/2 tasks done", "",
         "plan     plan-a  [active]", "         Plan A", "", "Tasks",
-        "  completed t1  One", "  claimed   t2  Two",
+        "  working   t2  Two", "", "Done (1) · T hide", "  done      t1  One",
     ]  # fmt: skip
     items = [item for _, item in detail_rows(entry) if item]
     assert [(item.kind, item.copy) for item in items] == [
-        ("note", "plan-a"), ("note", "plan-a/t1"), ("note", "plan-a/t2"),
+        ("note", "plan-a"), ("note", "plan-a/t2"), ("note", "plan-a/t1"),
     ]  # fmt: skip
-    assert "status   [claimed by codex]" in items[2].full
+    assert "status   [working by codex]" in items[1].full
 
 
 def _dated_plan(plan_id: str, status: str, last: str | None, created: str | None) -> PlanInfo:
@@ -2281,3 +2301,29 @@ def test_link_picker_ranks_the_conversation_title_then_the_project(
         assert choices[3].startswith("billing-production-service\t")
     finally:
         picker.cleanup()
+
+
+def test_waiting_dep_and_done_hidden():
+    from agops.session_view import plan_tasks
+    from agops.state import PlanState, TaskState
+
+    info = PlanInfo(
+        "p",
+        "Plan",
+        "active",
+        frozenset(),
+        {"a": "A", "b": "B"},
+        frozenset(),
+        dependencies={"b": ["a"]},
+    )
+    state = PlanState("p")
+    assert plan_tasks(info, state)[1]["status"] == "waiting"
+    state.tasks["a"] = TaskState(status="completed")
+    assert plan_tasks(info, state)[1]["status"] == "ready"
+    entry = plan_entry(info)
+    entry["tasks"] = plan_tasks(info, state)
+    hidden = "\n".join(text for text, _ in detail_rows(entry, done_expanded=False))
+    shown = "\n".join(text for text, _ in detail_rows(entry, done_expanded=True))
+    assert "Done (1) · T show" in hidden
+    assert "  done      a" not in hidden
+    assert "  done      a" in shown

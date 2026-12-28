@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime
 from functools import cached_property
 from pathlib import Path
@@ -396,6 +396,7 @@ class PlanInfo:
     created: str | None = None
     approval_revision: int | None = None
     approved_tasks: dict[str, str] | None = None
+    dependencies: dict[str, list[str]] = field(default_factory=dict)
     jira_text: tuple[str, ...] = ()
 
 
@@ -465,6 +466,11 @@ def plan_infos(hub: Hub) -> dict[str, PlanInfo]:
             created=plan_state.first_event_at if plan_state else None,
             approval_revision=approval_revision,
             approved_tasks=approved_tasks,
+            dependencies={
+                str(t["id"]): t.get("depends_on", [])
+                for t in (approved if approved_tasks is not None else plan).get("tasks", [])
+                if isinstance(t, dict) and t.get("id")
+            },
             jira_text=tuple(extra_text),
         )
     return infos
@@ -641,9 +647,11 @@ class SessionView:
         entry["plan_status"] = info.status if info else None
         entry["task_title"] = info.tasks.get(entry["task"] or "") if info else None
         entry["label"] = label_for(entry)
-        self.pull_paths[pane.pane] = tuple(dict.fromkeys(
-            cwd for cwd in (pane.cwd, (record or {}).get("cwd")) if isinstance(cwd, str) and cwd
-        ))
+        self.pull_paths[pane.pane] = tuple(
+            dict.fromkeys(
+                cwd for cwd in (pane.cwd, (record or {}).get("cwd")) if isinstance(cwd, str) and cwd
+            )
+        )
         self.pull_mentions[pane.pane] = pull_requests.mentions(
             (item["url"] for item in entry["urls"]), "saved link"
         )
@@ -733,10 +741,13 @@ class SessionView:
             linked_todos = todos.for_plan(plan_id, state=None) if todos is not None else []
             evidence = pull_requests.mentions(
                 (text for task in plan_state.tasks.values() for text in task.evidence),
-                "task evidence", self.github_alias,
+                "task evidence",
+                self.github_alias,
             )
             todo_refs = pull_requests.mentions(
-                (item.text for item in linked_todos), "todo", self.github_alias,
+                (item.text for item in linked_todos),
+                "todo",
+                self.github_alias,
             )
             plan_keys = jira_cache.extract_keys(
                 [info.title, *info.tasks.values(), *info.jira_text] if info else [], projects
@@ -773,8 +784,10 @@ class SessionView:
                         entry["next_action"] = "No ready task"
                 if overview and info is not None:
                     entry.update(
-                        tasks=tasks, plan_progress=progress,
-                        last_activity=info.last_activity, created=info.created,
+                        tasks=tasks,
+                        plan_progress=progress,
+                        last_activity=info.last_activity,
+                        created=info.created,
                     )
                 elif entry.get("kind") == "plan" and info is not None:
                     entry["tasks"] = tasks
@@ -840,6 +853,11 @@ def plan_tasks(info: PlanInfo, plan_state: PlanState) -> list[dict[str, Any]]:
         if info.status == "draft" and task is None:
             status = "draft"
         owner = task.owner if task and status == "claimed" else None
+        if status == "ready" and any(
+            task_status(plan_state, dep) != "completed"
+            for dep in info.dependencies.get(task_id, [])
+        ):
+            status = "waiting"
         tasks.append({"id": task_id, "title": title, "status": status, "owner": owner})
     return tasks
 
@@ -999,6 +1017,7 @@ def detail_rows(
     pr_mentions: Iterable[pull_requests.Mention] = (),
     pr_result: pull_requests.Result | None = None,
     tasks_folded: bool = False,
+    done_expanded: bool = True,
 ) -> list[Row]:
     """The lines of one pane below its name and meta lines, for the preview and the details.
 
@@ -1144,8 +1163,15 @@ def detail_rows(
     tasks = entry.get("tasks") or []
     if tasks:
         rows += heading(f"Tasks ({len(tasks)} hidden)" if tasks_folded else "Tasks")
-    for task in () if tasks_folded else tasks:
+    unfinished = [task for task in tasks if task["status"] != "completed"]
+    done = [task for task in tasks if task["status"] == "completed"]
+    for task in () if tasks_folded else unfinished + done:
+        if done and task is done[0]:
+            rows += heading(f"Done ({len(done)}) · T {'hide' if done_expanded else 'show'}")
+        if task["status"] == "completed" and not done_expanded:
+            continue
         status = task["status"]
+        status = {"claimed": "working", "completed": "done"}.get(status, status)
         owner = f" by {task['owner']}" if task.get("owner") else ""
         current = task["id"] == entry.get("task")
         marker = "  " + paint("yellow", "[current]") if current else ""
@@ -1191,9 +1217,7 @@ def detail_rows(
         line = f"  {paint('muted', added[:10])}  {shown}"
         rows.append((line, DetailItem("path", page["path"], page["path"], tuple(full), "pages")))
     pr_urls = {ref.url for ref, _, _ in pulls}
-    saved_links = [
-        item for item in entry.get("urls") or [] if item["url"].lower() not in pr_urls
-    ]
+    saved_links = [item for item in entry.get("urls") or [] if item["url"].lower() not in pr_urls]
     if saved_links:
         rows += heading("Saved links")
     for item in saved_links:
@@ -1254,8 +1278,11 @@ def detail_rows(
 
 
 def render(
-    entry: dict[str, Any], jira: dict[str, dict[str, Any]] | None = None, color: bool = False,
-    *, pr_mentions: Iterable[pull_requests.Mention] = (),
+    entry: dict[str, Any],
+    jira: dict[str, dict[str, Any]] | None = None,
+    color: bool = False,
+    *,
+    pr_mentions: Iterable[pull_requests.Mention] = (),
 ) -> str:
     """The details of one pane, for `sessions show` and the picker preview."""
     rows = detail_rows(entry, jira, color, pr_mentions=pr_mentions)
@@ -1531,7 +1558,7 @@ def link_session(
         agent, session = pane.agent, pane.session
     elif pane is not None and pane.agent:
         raise ValueError(
-            f"This {pane.agent} pane has no session id. For Codex, add \"session-id\" to "
+            f'This {pane.agent} pane has no session id. For Codex, add "session-id" to '
             "tui.terminal_title in ~/.codex/config.toml, or pass --agent and --session"
         )
     else:
@@ -1946,7 +1973,9 @@ class Picker:
             for entry in shown:
                 (self.preview_dir / f"{entry['pane']}.txt").write_text(
                     render(
-                        entry, self.jira, color=True,
+                        entry,
+                        self.jira,
+                        color=True,
                         pr_mentions=self.view.pull_mentions.get(entry["pane"], ()),
                     ),
                     encoding="utf-8",
@@ -2510,7 +2539,10 @@ class Picker:
         """
         assert self.preview_dir is not None
         rows = detail_rows(
-            entry, self.jira, color=True, site=self.jira_settings["site"],
+            entry,
+            self.jira,
+            color=True,
+            site=self.jira_settings["site"],
             pr_mentions=self.view.pull_mentions.get(entry["pane"], ()),
         )
         items = [item for _, item in rows if item is not None]

@@ -245,7 +245,9 @@ message. One plan that fails does not stop the rest; the message says `Cancelled
 the cursor only. Marks clear when the list reloads.
 `D` is refused inside an agent session (`AGOPS_AGENT_SESSION`), the same as `agops plan cancel`.
 
-In the Documents view, favorites appear first, followed by the last seven days and folded
+In the Documents view, press `1` for agops, `2` for Confluence, `3` for GitHub, or `4` for all.
+Use `r` to refresh GitHub in the background. Confluence uses an agent-synced local index.
+Favorites appear first, followed by the last seven days and folded
 months. Each row shows the title and date. A unique page and Artifact with the same plan, task,
 and title share a row. Search includes folded months.
 
@@ -275,6 +277,7 @@ the branch and fill in titles and states. Press `r` to refresh these results and
 |---|---|
 | `j` / `k`, `g` / `G` | Move between rows or jump to the first or last row |
 | `t` | Fold or unfold the plan's task list |
+| `T` | Show or hide completed tasks |
 | `ctrl-d` / `ctrl-u` | Jump down or up by half a pane |
 | `[` / `]` | Jump to the previous or next visible section |
 | `p` | Jump to the first visible pull request |

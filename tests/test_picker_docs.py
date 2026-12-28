@@ -95,6 +95,7 @@ def test_search_finds_folded_docs_and_paired_url(monkeypatch, tmp_path):
     view, _, _ = screen(monkeypatch, tmp_path)
 
     def fake_fzf(candidates, options, runner):
+        assert "--exact" in options
         query = next(
             option.removeprefix("--filter=") for option in options if option.startswith("--filter=")
         )
@@ -145,7 +146,7 @@ def test_bulk_hide_restore_and_preview(monkeypatch, tmp_path):
     assert view.left.visible[1].age == picker_docs.short_date(date.today().isoformat())
     view.action("j")
     assert "Enter: expand or collapse" in view.preview()
-    assert "Old" in view.preview()
+    assert "Projects" in view.preview()
     view.action("\r")
     view.left.marks.update({"page:/tmp/report.html", "page:/tmp/old.html"})
     view.action("x")
@@ -199,7 +200,9 @@ def test_month_highlights_grouped_by_day(monkeypatch, tmp_path):
     view.action("j")
     preview = view.preview()
     assert "4 documents" in preview
-    assert "+2 more" in preview
+    assert "Projects" in preview
+    assert "Formats" in preview
+    assert "More 0" not in preview
     assert "1 Jan" in preview
 
 
@@ -255,3 +258,57 @@ def test_list_date_once_per_run_and_selected_row(monkeypatch, tmp_path):
     ]
     assert sum(day in row for row in doc_rows) == 2
     assert any("›" in row for row in doc_rows)
+
+
+def test_remote_views_group_search_and_open(monkeypatch, tmp_path):
+    from agops import doc_sources
+
+    remote = [
+        dict(
+            kind="github",
+            id="github:1",
+            title="Guide",
+            group="example/repo",
+            path="docs/setup/guide.md",
+            url="https://example.com/guide",
+            date="",
+            excerpt="Instructions",
+            synced_at="today",
+        ),
+        dict(
+            kind="confluence",
+            id="confluence:1",
+            title="Notes",
+            group="Example",
+            path="Parent/Notes",
+            url="https://example.com/notes",
+            date="2020-01-02",
+            excerpt="Meeting",
+            synced_at="today",
+        ),
+    ]
+    monkeypatch.setattr(doc_sources, "load", lambda root: remote)
+    view, opened, _ = screen(monkeypatch, tmp_path)
+    view.action("3")
+    assert view.match_count == 1
+    assert view.left.key == "month:example/repo"
+    assert "docs/setup" in view.preview()
+    assert "Synced today" in view.preview()
+    view.action("\r")
+    assert any("docs/setup" in row.text for row in view.left.visible)
+    view.action("j")
+    assert "Instructions" in view.preview()
+    view.action("n")
+    assert not opened
+    view.action("\r")
+    assert opened == ["https://example.com/guide"]
+    view.action("2")
+    assert view.left.key == "month:Example"
+    assert "Parent/Notes" in view.preview()
+    view.action("\r")
+    assert any("Parent/Notes" in row.text for row in view.left.visible)
+    view.action("j")
+    assert "2020-01-02" in view.preview()
+    view.action("4")
+    assert view.match_count == 4
+    assert "month:example/repo" in [r.key for r in view.left.visible]

@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import textwrap
+import threading
 from collections import Counter
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
@@ -101,9 +102,21 @@ def page_excerpt(doc: dict[str, Any]) -> list[str]:
 
 
 def doc_key(doc: dict[str, Any]) -> str:
+    if doc.get("kind") in {"github", "confluence"}:
+        return str(doc.get("id"))
     if doc.get("kind") == "page":
         return "page:" + str(doc.get("path") or doc.get("vault_path") or "")
     return "artifact:" + str(sv.artifact_id(doc.get("url") or ""))
+
+
+def short_sync(value: str | None) -> str:
+    moment = sv.local_time(value)
+    return moment.strftime("%d %b %Y %H:%M").lstrip("0") if moment else clean(value)
+
+
+def folder(doc: dict[str, Any]) -> str:
+    path = str(doc.get("path") or "")
+    return path if doc.get("kind") == "confluence" else path.rpartition("/")[0]
 
 
 class DocsScreen:
@@ -111,6 +124,9 @@ class DocsScreen:
         self.picker = picker
         self.left = PaneList()
         self.searching = False
+        self.source = "agops"
+        self.worker = None
+        self.refresh_result = None
         self.hidden = False
         self.expanded: set[str] = set()
         self.preview_top = 0
@@ -165,14 +181,31 @@ class DocsScreen:
             else:
                 for doc in group:
                     self.docs[doc_key(doc)] = doc
+        from . import doc_sources
+
+        for doc in doc_sources.load(self.picker.hub.root):
+            self.docs[doc_key(doc)] = doc
         self.rebuild()
+
+    def poll(self) -> bool:
+        if self.worker and not self.worker.is_alive():
+            self.worker = None
+            self.reload()
+            self.picker.notify(self.refresh_result or "Documents refreshed")
+            return True
+        return False
 
     def rebuild(self) -> None:
         previous = self.left.key
         docs = [
             d
             for k, d in self.docs.items()
-            if (k in self.hidden_keys) == self.hidden
+            if (
+                self.source == "all"
+                or (self.source == "agops" and d.get("kind") in {"page", "artifact"})
+                or d.get("kind") == self.source
+            )
+            and (k in self.hidden_keys) == self.hidden
             and (self.picker.show_cancelled or not d.get("cancelled"))
         ]
         docs.sort(key=lambda d: d.get("at") or "", reverse=True)
@@ -180,7 +213,7 @@ class DocsScreen:
             candidates = [
                 f"{i}\t"
                 + " ".join(
-                    str(d.get(k) or "")
+                    clean(d.get(k) or "")
                     for k in (
                         "title",
                         "plan",
@@ -191,6 +224,8 @@ class DocsScreen:
                         "url",
                         "date",
                         "kind",
+                        "group",
+                        "excerpt",
                     )
                 )
                 + " "
@@ -199,7 +234,14 @@ class DocsScreen:
             ]
             code, matches = sv.fzf(
                 candidates,
-                ["--delimiter", "\t", "--nth=2..", "--no-sort", f"--filter={self.left.query}"],
+                [
+                    "--delimiter",
+                    "\t",
+                    "--nth=2..",
+                    "--no-sort",
+                    "--exact",
+                    f"--filter={self.left.query}",
+                ],
                 self.picker.fzf_runner,
             )
             if code == sv.FZF_MISSING:
@@ -216,6 +258,8 @@ class DocsScreen:
             day = doc.get("date") or "-"
             if key in self.favorites:
                 group = "Favorites"
+            elif doc.get("kind") in {"github", "confluence"}:
+                group = doc.get("group") or "Other"
             elif day >= cutoff.isoformat():
                 group = "Last 7 days"
             else:
@@ -225,7 +269,10 @@ class DocsScreen:
         title_counts = Counter(clean(doc.get("title")).casefold() for doc in docs)
         rows = []
         names = [name for name in ("Favorites", "Last 7 days") if name in buckets]
-        names += sorted((name for name in buckets if name not in names), reverse=True)
+        rest = [name for name in buckets if name not in names]
+        months = sorted((n for n in rest if re.fullmatch(r"\d{4}-\d{2}", n)), reverse=True)
+        names += months + sorted(n for n in rest if n not in months)
+
         for name in names:
             month = name not in {"Favorites", "Last 7 days"}
             try:
@@ -242,13 +289,29 @@ class DocsScreen:
                 )
             )
             if not month or name in self.expanded or self.left.query:
-                for doc in buckets[name]:
-                    title = clean(doc.get("title")) or "Untitled"
-                    suffix = (
-                        f" · {doc.get('task') or doc.get('plan') or ''}"
-                        if title_counts[title.casefold()] > 1
-                        else ""
+                group_docs = buckets[name]
+                if name not in {"Favorites", "Last 7 days"} and any(
+                    d.get("kind") in {"github", "confluence"} for d in group_docs
+                ):
+                    group_docs = sorted(
+                        group_docs,
+                        key=lambda d: (folder(d).casefold(), clean(d.get("title")).casefold()),
                     )
+                last_folder = None
+                for doc in group_docs:
+                    if doc.get("kind") in {"github", "confluence"} and name not in {
+                        "Favorites",
+                        "Last 7 days",
+                    }:
+                        parent = folder(doc)
+                        if parent != last_folder:
+                            rows.append(ScreenRow(None, "  " + (parent or "Root")))
+                            last_folder = parent
+                    title = clean(doc.get("title")) or "Untitled"
+                    context = (
+                        doc.get("task") or doc.get("plan") or doc.get("path") or doc.get("group")
+                    )
+                    suffix = f" · {context or ''}" if title_counts[title.casefold()] > 1 else ""
                     rows.append(
                         ScreenRow(doc_key(doc), title + suffix, short_date(doc.get("date") or ""))
                     )
@@ -271,6 +334,10 @@ class DocsScreen:
             elif isinstance(key, str) and key.isprintable():
                 self.left.query += key
                 self.rebuild()
+        elif key in ("1", "2", "3", "4"):
+            self.source = {"1": "agops", "2": "confluence", "3": "github", "4": "all"}[key]
+            self.left.marks.clear()
+            self.rebuild()
         elif key in ("/", "i"):
             self.searching = True
         elif key == "\x1b":
@@ -309,6 +376,20 @@ class DocsScreen:
             self.rebuild()
         elif key == "r":
             self.reload(refresh=True)
+            if self.source in {"github", "all"} and not self.worker:
+                from . import doc_sources
+
+                def refresh():
+                    try:
+                        self.refresh_result = doc_sources.refresh(self.picker.hub.root)
+                    except Exception as exc:
+                        self.refresh_result = f"Refresh failed: {exc}"
+
+                self.worker = threading.Thread(target=refresh, daemon=True)
+                self.worker.start()
+                self.picker.notify("Refreshing GitHub; Confluence needs agent sync")
+            elif self.source == "confluence":
+                self.picker.notify("Confluence needs agent sync")
         elif key in ("P", "x"):
             values = self.favorites if key == "P" else self.hidden_keys
             before = set(values)
@@ -331,12 +412,13 @@ class DocsScreen:
             items = []
             for doc in self.targets():
                 if key == "n":
-                    self.picker.open_note({"plan": doc["plan"]})
+                    if doc.get("plan"):
+                        self.picker.open_note({"plan": doc["plan"]})
                     continue
                 target_doc = doc.get("paired") or doc if key == "A" else doc
                 target = (
                     target_doc.get("url")
-                    if target_doc.get("kind") == "artifact"
+                    if target_doc.get("kind") in {"artifact", "github", "confluence"}
                     else target_doc.get("path")
                 )
                 if key == "A" and target_doc.get("kind") != "artifact":
@@ -344,7 +426,9 @@ class DocsScreen:
                 if target and key == "y":
                     items.append(
                         sv.DetailItem(
-                            "url" if target_doc.get("kind") == "artifact" else "path",
+                            "url"
+                            if target_doc.get("kind") in {"artifact", "github", "confluence"}
+                            else "path",
                             target,
                             target,
                             (),
@@ -367,20 +451,59 @@ class DocsScreen:
                 label = datetime.strptime(month, "%Y-%m").strftime("%B %Y")
             except ValueError:
                 label = month
-            days: dict[str, list[str]] = {}
-            for doc in docs:
-                days.setdefault(doc.get("date") or "", []).append(clean(doc.get("title")))
+            dates = sorted(d.get("date") for d in docs if d.get("date") and d.get("date") != "-")
             lines = [tint("heading", label), f"{len(docs)} documents  ·  Enter: expand or collapse"]
-            for day, titles in days.items():
-                lines += ["", tint("muted", f"{short_date(day)}  ·  {len(titles)}")]
-                lines += ["  " + title for title in titles[:2]]
-                if len(titles) > 2:
-                    lines.append(tint("muted", f"  +{len(titles) - 2} more"))
+            if dates:
+                lines.append(f"{short_date(dates[0])} – {short_date(dates[-1])}")
+
+            def project(doc):
+                plan = self.picker.view.plans.get(doc.get("plan"))
+                names = sorted(getattr(plan, "projects", ()) or ())
+                return clean(
+                    doc.get("group")
+                    or ("Multiple projects" if len(names) > 1 else next(iter(names), "Other"))
+                )
+
+            remote = all(d.get("kind") in {"github", "confluence"} for d in docs)
+            projects = Counter((folder(d) or "Root") if remote else project(d) for d in docs)
+            lines += ["", tint("heading", "Folders" if remote else "Projects")]
+            if remote:
+                synced = max((d.get("synced_at") or "" for d in docs), default="")
+                if synced:
+                    lines.append("Synced " + short_sync(synced))
+            for name, count in projects.most_common(8):
+                bar = "█" * max(1, round(8 * count / len(docs)))
+                lines.append(f"  {name}  {bar} {count}")
+            remaining = sum(count for _, count in projects.most_common()[8:])
+            if remaining:
+                lines.append(f"  Other {'folders' if remote else 'projects'}  {remaining}")
+            formats = Counter(
+                "Page + link" if d.get("paired") else d.get("kind", "Other").title() for d in docs
+            )
+            lines += [
+                "",
+                tint("heading", "Formats"),
+                "  " + " · ".join(f"{name} {count}" for name, count in formats.items()),
+            ]
             return "\n".join(lines)
         doc = self.docs.get(key)
         if not doc:
             return ""
         title = clean(doc.get("title")) or "Untitled"
+        if doc.get("kind") in {"github", "confluence"}:
+            return "\n".join(
+                [
+                    tint("heading", title),
+                    clean(doc.get("kind")).title() + " · " + clean(doc.get("group")),
+                    clean(doc.get("path")),
+                    "Updated " + clean(doc.get("date")) if doc.get("date") else "",
+                    "",
+                    clean(doc.get("excerpt")),
+                    "",
+                    clean(doc.get("url")),
+                    "Synced " + short_sync(doc.get("synced_at")),
+                ]
+            )
         target = doc.get("url") if doc.get("kind") == "artifact" else doc.get("path")
         artifact = doc.get("paired") or (doc if doc.get("kind") == "artifact" else None)
         kind = (
@@ -472,11 +595,13 @@ class DocsScreen:
             flags.append(f"{len(self.left.marks)} marked")
         if self.picker.show_cancelled:
             flags.append("cancelled")
-        header = f"Documents  {self.match_count}"
+        source = "GitHub" if self.source == "github" else self.source.title()
+        header = f"Documents · {source} · {self.match_count}"
         if flags:
             header += "  ·  " + " · ".join(flags)
         write_line(window, 0, 0, split, header, accent)
         write_line(window, 0, right_x, right_width, "Preview", accent)
+        write_line(window, 1, 0, split, "1 Agops  2 Confluence  3 GitHub  4 All", accent)
         self.draw_list(window, split - 1, colors, selected)
         if not self.left.visible:
             write_line(window, 2, 0, split - 1, "No matching docs", accent)

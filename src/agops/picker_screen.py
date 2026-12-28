@@ -135,7 +135,8 @@ class PickerScreen:
         self.parked = False
         self.unparked_selection = None
         self.saved_view = None
-        self.help = False
+        self.help = None
+        self.docs_screen = None
         self.pins = picker_data.load_pins()
         self.counts: Counter[str] = Counter()
         self.reload_rows(selected)
@@ -438,6 +439,24 @@ class PickerScreen:
 
     def action(self, key: str | int, dialog: Callable[..., T]) -> bool:
         """Return True when the popup should close."""
+        if self.help is not None:
+            if self.help.action(key):
+                self.help = None
+            return False
+        searching = self.docs_screen.searching if self.docs_screen else self.searching
+        if key == curses.KEY_F1 or (key == "?" and not searching):
+            from .picker_help import HelpScreen
+
+            section = "Documents" if self.docs_screen else (
+                "Details" if self.right_focused else "Parked" if self.parked else "Sessions"
+            )
+            self.help = HelpScreen(section)
+            return False
+        if self.docs_screen is not None:
+            result = self.docs_screen.action(key)
+            if result == "back":
+                self.docs_screen = None
+            return result == "quit"
         if (
             not self.searching
             and key == "\x1b"
@@ -447,12 +466,6 @@ class PickerScreen:
         ):
             key = "a"
             self.right_focused = False
-        if not self.searching and key == "?":
-            self.help = not self.help
-            return False
-        if self.help:
-            self.help = False
-            return False
         if not self.searching and not self.right_focused and key == "S":
             if not self.parked:
                 self.unparked_selection = self.left.key
@@ -523,7 +536,10 @@ class PickerScreen:
         if key == "\x1b":
             return True
         if key == "d":
-            return dialog(self.picker.docs) == "quit"
+            from .picker_docs import DocsScreen
+
+            self.docs_screen = DocsScreen(self.picker)
+            return False
         if key == "r":
             self.picker.notify("Refreshing Jira and pull requests…")
             self.picker._docs = None
@@ -568,6 +584,12 @@ class PickerScreen:
     def draw(
         self, window: curses.window, colors: ColorMap, selected: ColorMap, status: str
     ) -> None:
+        if self.help is not None:
+            self.help.draw(window, colors, selected, status)
+            return
+        if self.docs_screen is not None:
+            self.docs_screen.draw(window, colors, selected, status)
+            return
         height, width = window.getmaxyx()
         accent = colors.get(STYLES["heading"], curses.A_BOLD)
         window.erase()
@@ -640,28 +662,17 @@ class PickerScreen:
                 full[self.selected_top : self.selected_top + selected_height], selected_y + 1
             ):
                 write_runs(window, y, right_x, line)
-        message = (
-            (
-                "h back  j/k move  t tasks  [/] section  p PRs  y copy  enter open  / search"
-                if self.right_focused
-                else (
-                    "a filter  ^G group  P pin  Tab mark  r refresh  d docs "
-                    "s park/resume  S parked  D cancel  L link  / search"
-                )
-            )
-            if self.help
-            else status
-        )
+        message = status
         if self.searching or (self.active.query and not status):
             label = "Details" if self.right_focused else "Sessions"
             message = f"{label} /{self.active.query}"
         if message:
             write_line(window, height - 2, 0, width - 1, message, accent)
         hints = (
-            "h back  j/k move  t tasks  ^D/^U page  [/] section  p PRs  "
+            "? Shortcuts  h back  j/k move  t tasks  ^D/^U page  [/] section  p PRs  "
             "enter open  y copy  / search  q quit"
             if self.right_focused
-            else "a filter  ^G group  P pin  j/k move  l details  / search  ? help"
+            else "? Shortcuts  d Docs  a filter  ^G group  P pin  j/k move  l details  / search"
         )
         write_line(window, height - 1, 0, width - 1, hints, accent)
 
@@ -955,10 +966,7 @@ def run_screen(picker: Picker) -> int:
 
     try:
         picker.load(previews=False)
-        if picker.rows:
-            curses.wrapper(loop)
-        else:
-            picker.notify("No Claude Code or Codex panes and no open plans")
+        curses.wrapper(loop)
     except KeyboardInterrupt:
         pass
     finally:

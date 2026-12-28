@@ -200,7 +200,7 @@ filter Needs you and `esc` to return. Approval and blocker rows appear inline, e
 has a linked pane. A row shows time since its last recorded update or checkpoint when available.
 
 Press `P` to pin a session or plan locally. Press `ctrl-g` to cycle status, project, and default
-grouping. Pinned rows stay at the top. Press `?` for help. The picker checks local panes, links,
+grouping. Pinned rows stay at the top. Press `?` for the shortcut map, or `F1` even during search. Tab switches its sections. The picker checks local panes, links,
 and plan events every two seconds. Press `r` to refresh Jira and pull requests. If a pane jump
 fails, the picker reports the failure and stays open. When curses is unavailable, the fzf fallback has a separate attention list and no live polling.
 
@@ -245,17 +245,20 @@ message. One plan that fails does not stop the rest; the message says `Cancelled
 the cursor only. Marks clear when the list reloads.
 `D` is refused inside an agent session (`AGOPS_AGENT_SESSION`), the same as `agops plan cancel`.
 
-In the docs list:
+In the Documents view, favorites appear first, followed by the last seven days and folded
+months. Each row shows the title and date. A unique page and Artifact with the same plan, task,
+and title share a row. Search includes folded months.
 
 | Key | Action |
 |---|---|
-| `enter`, `l`, or `o` | Open the page or Artifact |
-| `y` | Copy the path or URL |
-| `n` | Open the plan note |
-| `c` | Show or hide cancelled plans |
-| `tab` | Mark rows |
-| `h`, `esc` | Back to the session list |
-| `q` | Close the picker |
+| `enter`, `l`, `o` | Open the local page first, or the Artifact; Enter folds a month |
+| `A` | Open the Artifact |
+| `y`, `n` | Copy the default path or URL; open the plan note |
+| `P`, `x`, `X` | Toggle favorite; hide or restore locally; toggle hidden view |
+| `tab`, `shift-tab`, `u` | Mark rows for bulk actions; clear marks |
+| `c`, `r` | Toggle cancelled plans; reload |
+| `/`, `i`, `esc` | Search all documents; stop or clear search, then go back |
+| `h`, `q` | Back to sessions; close the picker |
 
 Press `l` to focus the right pane and `h` to return to the left. Both panes keep their selections,
 scroll positions, and filters when focus changes. In the right pane, the cursor

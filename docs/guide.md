@@ -648,6 +648,14 @@ calls with an Artifact URL in `~/.local/state/agops/artifacts.jsonl`. `AGOPS_STA
 the index directory. It finds the plan from a known `agops-plan` meta tag first, then the session's
 link. The index is never pruned. `agops sessions pick --dry-run` reports `docs_ms` for the docs load.
 
+In the curses Documents view, favorites come first, followed by recent documents and folded
+months. Matching unique pages and Artifacts share a row. Search includes folded months. Use
+`P` to favorite, `x` to hide or restore locally, and `X` to show hidden rows. `tab` and
+`shift-tab` mark rows for bulk actions; `u` clears marks. `enter`, `l`, or `o` opens the local
+page first; `A` opens the Artifact. `y` copies the default path or URL, `n` opens the note,
+`c` toggles cancelled plans, and `r` reloads. Enter on a month folds or unfolds it. `h` goes
+back, while `esc` first stops or clears search. The fzf fallback keeps its separate docs list.
+
 The header counts **Needs you**, **Working**, **Idle**, **Plans**, and **Review idle** rows.
 Needs you includes Claude and Codex input prompts, plan approvals, and blocked tasks. Working
 includes active sessions and Claude shell commands. Idle includes ready sessions and sessions
@@ -658,7 +666,7 @@ linked panes. Press `a` to filter Needs you and `esc` to return. The preview sho
 and evidence. A row shows time since its last recorded update or checkpoint when available.
 
 Press `P` to pin a session or plan locally. `ctrl-g` cycles status, project, and default grouping.
-Pinned rows stay at the top. Press `?` for help. The picker checks local panes, links, and plan
+Pinned rows stay at the top. Press `?` for the shortcut map, or `F1` even during search. Tab switches its sections. The picker checks local panes, links, and plan
 events every two seconds. `r` refreshes Jira and pull requests. A failed jump shows a message and
 keeps the picker open. When curses is unavailable, the fzf fallback has a separate attention list and no live polling.
 

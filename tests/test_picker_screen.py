@@ -289,3 +289,44 @@ def test_status_groups_sort_newest_first_and_preserve_selection(monkeypatch):
     view.reload_rows("%1")
     assert [row.key for row in view.left.visible if row.key] == ["%2", "%1", "%3"]
     assert view.left.key == "%1"
+
+
+def test_help_preserves_search_and_selection(monkeypatch):
+    view = screen(monkeypatch)
+    view.searching = True
+    view.left.query = "work"
+    view.left.marks.add("%1")
+    view.action(picker_screen.curses.KEY_F1, lambda *args: None)
+    assert view.help is not None
+    view.action("\t", lambda *args: None)
+    view.action("\x1b", lambda *args: None)
+    assert view.help is None
+    assert view.searching and view.left.query == "work"
+    assert view.left.key == "%1" and view.left.marks == {"%1"}
+
+
+def test_docs_overlay_routes_and_preserves_sessions(monkeypatch):
+    import sys
+
+    class Docs:
+        searching = False
+
+        def __init__(self, picker):
+            self.keys = []
+
+        def action(self, key):
+            self.keys.append(key)
+            return "back" if key == "h" else None
+
+    monkeypatch.setitem(sys.modules, "agops.picker_docs", SimpleNamespace(DocsScreen=Docs))
+    view = screen(monkeypatch)
+    view.left.marks.add("%1")
+    view.action("d", lambda *args: None)
+    docs = view.docs_screen
+    view.action("?", lambda *args: None)
+    assert view.help is not None
+    view.action("?", lambda *args: None)
+    view.action("j", lambda *args: None)
+    view.action("h", lambda *args: None)
+    assert docs.keys == ["j", "h"]
+    assert view.docs_screen is None and view.left.marks == {"%1"}
